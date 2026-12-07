@@ -1,0 +1,1180 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""King Legacy Fishing Macro - macOS port.
+
+Original Windows build: "King Legacy Fish Macro.exe" by AsphaltCake
+(YouTube: https://www.youtube.com/@AsphaltCake).
+
+This keeps the original UI, settings format and pixel-detection logic, but
+replaces everything that was Windows-only:
+
+  * win32api mouse_event     -> pynput mouse controller (Quartz events)
+  * `keyboard` package       -> pynput global hotkeys (no root required)
+  * win32gui window focusing -> removed (no focus hijacking)
+  * shcore DPI calls         -> guarded to Windows
+  * settings next to the exe -> ~/Library/Application Support on macOS
+
+The detection helpers are pure functions so they can be unit-tested without
+a display (see tests/test_vision.py).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+import numpy as np
+from PIL import Image, ImageTk
+from klfm_vision import find_bar_bounds, find_line_x, is_white_with_tolerance
+
+# --------------------------------------------------------------------------
+# Constants
+# --------------------------------------------------------------------------
+
+APP_NAME = "King Legacy Fish Macro"
+APP_DIR_NAME = "KingLegacyFishMacro"
+SETTINGS_FILENAME = "KingLegacySettings.txt"
+
+IS_MAC = sys.platform == "darwin"
+IS_WIN = sys.platform == "win32"
+
+DEFAULT_RESOLUTION = (2560, 1440)
+DEFAULT_FISH_BOX = {"x": 820, "y": 992, "width": 921, "height": 39}
+DEFAULT_HOTKEYS = {"start_stop": "f1", "change_area": "f2", "exit": "f3"}
+
+YOUTUBE_URL = "https://www.youtube.com/@AsphaltCake?sub_confirmation=1"
+
+# The Windows build silently opened YouTube and injected Tab/Tab/Enter on first
+# launch to subscribe the user to the author's channel. That is surprising and
+# it types into whatever window happens to be focused, so the port leaves it
+# off unless the user explicitly opts in.
+AUTO_SUBSCRIBE = os.environ.get("KLFM_AUTO_SUBSCRIBE", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
+TERMS_TEXT = (
+    "═════════════════════════════════════════════════════\n"
+    "                    KING LEGACY FISHING MACRO\n"
+    "                          by AsphaltCake\n"
+    "═════════════════════════════════════════════════════\n"
+    "\n"
+    "By using this macro, you agree to the following:\n"
+    "\n"
+    "1. USAGE & LIABILITY\n"
+    "   • This macro is for King Legacy fishing automation\n"
+    "   • Author is NOT responsible for any issues\n"
+    "   • No guarantee of functionality\n"
+    "\n"
+    "2. COMPLIANCE\n"
+    "   • You are responsible for following game rules\n"
+    "   • Use responsibly and at your own discretion\n"
+    "\n"
+    "3. CREDITS\n"
+    "   • Original Author: AsphaltCake\n"
+    "   • YouTube: https://www.youtube.com/@AsphaltCake\n"
+    "   • If you share or modify, credit the original author\n"
+    "\n"
+    "By clicking OK, you accept these terms.\n"
+    "═════════════════════════════════════════════════════\n"
+)
+
+_LOG_PATH = None
+
+
+def log(message: str) -> None:
+    """Print to stdout and (when configured) append to a log file."""
+    print(message, flush=True)
+    if not _LOG_PATH:
+        return
+    try:
+        with open(_LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# Paths / permissions
+# --------------------------------------------------------------------------
+
+
+def app_data_dir() -> str:
+    if IS_MAC:
+        return os.path.join(
+            os.path.expanduser("~"), "Library", "Application Support", APP_DIR_NAME
+        )
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def get_settings_path() -> str:
+    """Get the correct path for the settings file, works with PyInstaller."""
+    base = app_data_dir()
+    try:
+        os.makedirs(base, exist_ok=True)
+    except OSError:
+        pass
+    return os.path.join(base, SETTINGS_FILENAME)
+
+
+def legacy_settings_path():
+    """Where the Windows build (or an older mac build) kept the settings."""
+    candidates = []
+    if getattr(sys, "frozen", False):
+        candidates.append(os.path.join(os.path.dirname(sys.executable), SETTINGS_FILENAME))
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), SETTINGS_FILENAME))
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def open_macos_privacy_pane(pane: str) -> None:
+    """Open the relevant System Settings privacy pane (macOS only)."""
+    if not IS_MAC:
+        return
+    anchors = {
+        "accessibility": "Privacy_Accessibility",
+        "screen": "Privacy_ScreenCapture",
+    }
+    try:
+        subprocess.run(
+            [
+                "open",
+                "x-apple.systempreferences:com.apple.preference.security?"
+                + anchors.get(pane, "Privacy"),
+            ],
+            check=False,
+        )
+    except OSError as exc:
+        log(f"Could not open System Settings: {exc}")
+
+
+# --------------------------------------------------------------------------
+# Vision helpers live in klfm_vision.py (pure functions, unit-tested)
+# --------------------------------------------------------------------------
+
+
+# --------------------------------------------------------------------------
+# Input backends (lazy imports so the module is importable on headless CI)
+# --------------------------------------------------------------------------
+
+
+def key_name_from_pynput(pkb, key):
+    """Normalise a pynput key event to the lowercase names used in settings."""
+    modifiers = {
+        "ctrl_l": "ctrl",
+        "ctrl_r": "ctrl",
+        "shift_l": "shift",
+        "shift_r": "shift",
+        "alt_l": "alt",
+        "alt_r": "alt",
+        "alt_gr": "alt",
+        "cmd_l": "cmd",
+        "cmd_r": "cmd",
+    }
+    if isinstance(key, pkb.KeyCode):
+        char = key.char
+        return char.lower() if char else None
+    return modifiers.get(key.name, key.name)
+
+
+def pynput_key_from_name(pkb, name: str):
+    """Map a settings key name ('f1', 'b', 'space', ...) to a pynput key."""
+    if not name:
+        return None
+    name = name.strip().lower()
+    aliases = {
+        "escape": "esc",
+        "return": "enter",
+        "control": "ctrl",
+        "command": "cmd",
+        "super": "cmd",
+        "win": "cmd",
+        "meta": "cmd",
+        "pageup": "page_up",
+        "pagedown": "page_down",
+        "del": "delete",
+        "capslock": "caps_lock",
+        " ": "space",
+    }
+    name = aliases.get(name, name)
+    if len(name) == 1:
+        return pkb.KeyCode.from_char(name)
+    return getattr(pkb.Key, name, None)
+
+
+class MouseDriver:
+    """Left-button press/release on the current cursor position."""
+
+    def __init__(self):
+        from pynput.mouse import Button, Controller
+
+        self._button = Button.left
+        self._mouse = Controller()
+        self._down = False
+
+    @property
+    def is_down(self) -> bool:
+        return self._down
+
+    def press(self) -> None:
+        if not self._down:
+            self._mouse.press(self._button)
+            self._down = True
+
+    def release(self) -> None:
+        if self._down:
+            self._mouse.release(self._button)
+            self._down = False
+
+
+class ScreenCapture:
+    """Thin wrapper around mss that keeps the BGRA numpy array."""
+
+    def __init__(self):
+        import mss
+
+        self._sct = mss.mss()
+
+    def grab(self, box: dict) -> np.ndarray:
+        monitor = {
+            "left": int(box["x"]),
+            "top": int(box["y"]),
+            "width": max(1, int(box["width"])),
+            "height": max(1, int(box["height"])),
+        }
+        return np.asarray(self._sct.grab(monitor))
+
+    def grab_full(self) -> Image.Image:
+        shot = self._sct.grab(self._sct.monitors[1])
+        return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+    def close(self) -> None:
+        try:
+            self._sct.close()
+        except Exception:  # pragma: no cover - best effort
+            pass
+
+
+class HotkeyService:
+    """Global hotkeys on a background pynput listener.
+
+    Events are delivered to a queue that the Tk thread polls, because Tk is
+    not safe to touch from the listener thread.
+    """
+
+    def __init__(self, events: "queue.Queue"):
+        self._events = events
+        self._pkb = None
+        self._listener = None
+        self._bindings = {}
+        self._capture_action = None
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        from pynput import keyboard as pkb
+
+        self._pkb = pkb
+        self._listener = pkb.Listener(on_press=self._on_press)
+        self._listener.daemon = True
+        self._listener.start()
+
+    def stop(self) -> None:
+        listener, self._listener = self._listener, None
+        if listener is not None:
+            listener.stop()
+
+    def set_bindings(self, bindings: dict) -> None:
+        with self._lock:
+            self._bindings = dict(bindings)
+
+    def begin_capture(self, action: str) -> None:
+        with self._lock:
+            self._capture_action = action
+
+    def cancel_capture(self) -> None:
+        with self._lock:
+            self._capture_action = None
+
+    def _on_press(self, key) -> None:
+        if self._pkb is None:
+            return
+        name = key_name_from_pynput(self._pkb, key)
+        if not name:
+            return
+        with self._lock:
+            capture = self._capture_action
+            if capture is not None:
+                self._capture_action = None
+                self._events.put(("rebind", (capture, name)))
+                return
+            action = next(
+                (a for a, bound in self._bindings.items() if bound == name), None
+            )
+        if action is not None:
+            self._events.put(("action", action))
+
+
+# --------------------------------------------------------------------------
+# Area selector overlay
+# --------------------------------------------------------------------------
+
+
+class SingleBoxSelector:
+    """Fullscreen overlay for selecting a single box area."""
+
+    def __init__(self, parent, screenshot, initial_area, box_name, callback):
+        self.callback = callback
+        self.screenshot = screenshot
+        self.box_name = box_name
+        self.window = tk.Toplevel(parent)
+        self.window.attributes("-fullscreen", True)
+        self.window.attributes("-topmost", True)
+        self.screen_width = self.window.winfo_screenwidth()
+        self.screen_height = self.window.winfo_screenheight()
+        self._set_cursor("cross")
+
+        # Retina displays return 2x pixel screenshots; Tk canvases work in
+        # points, so scale the frozen image down before drawing it.
+        if screenshot.size != (self.screen_width, self.screen_height):
+            screenshot = screenshot.resize(
+                (self.screen_width, self.screen_height), Image.LANCZOS
+            )
+        self.canvas = tk.Canvas(
+            self.window,
+            width=self.screen_width,
+            height=self.screen_height,
+            highlightthickness=0,
+        )
+        self.canvas.pack()
+        self.photo = ImageTk.PhotoImage(screenshot)
+        self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
+
+        self.x1 = int(initial_area["x"])
+        self.y1 = int(initial_area["y"])
+        self.x2 = self.x1 + int(initial_area["width"])
+        self.y2 = self.y1 + int(initial_area["height"])
+        self.dragging = False
+        self.drag_corner = None
+        self.drag_start_x = 0
+        self.drag_start_y = 0
+        self.resize_threshold = 10
+        self.rect = self.canvas.create_rectangle(
+            self.x1,
+            self.y1,
+            self.x2,
+            self.y2,
+            outline="#2196F3",
+            width=3,
+            fill="#2196F3",
+            stipple="gray50",
+        )
+        label_x = self.x1 + (self.x2 - self.x1) // 2
+        self.label = self.canvas.create_text(
+            label_x,
+            self.y1 - 20,
+            text=box_name,
+            font=("Helvetica", 14, "bold"),
+            fill="#2196F3",
+        )
+        self.handles = []
+        self.create_handles()
+
+        instructions = (
+            "Drag corners to resize | Drag box to move | "
+            "Press ENTER to save | ESC to cancel"
+        )
+        self.canvas.create_text(
+            self.screen_width // 2,
+            30,
+            text=instructions,
+            font=("Helvetica", 12, "bold"),
+            fill="white",
+            tags="instructions",
+        )
+        self.canvas.bind("<Button-1>", self.on_mouse_down)
+        self.canvas.bind("<B1-Motion>", self.on_mouse_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_mouse_up)
+        self.canvas.bind("<Motion>", self.on_mouse_move)
+        self.window.bind("<Return>", lambda e: self.save_and_close())
+        self.window.bind("<Escape>", lambda e: self.cancel())
+        self.window.bind("<KP_Enter>", lambda e: self.save_and_close())
+        self.window.lift()
+        self.window.focus_force()
+
+    def _set_cursor(self, name: str) -> None:
+        if IS_MAC and name in ("cross", "crosshair"):
+            name = "crosshair"
+        if IS_MAC and name.endswith("_corner"):
+            name = "crosshair"
+        try:
+            self.window.configure(cursor=name)
+        except tk.TclError:
+            pass
+
+    def create_handles(self):
+        """Create corner handles."""
+        handle_size = 12
+        for handle in self.handles:
+            self.canvas.delete(handle)
+        self.handles.clear()
+        corners = [
+            (self.x1, self.y1),
+            (self.x2, self.y1),
+            (self.x1, self.y2),
+            (self.x2, self.y2),
+        ]
+        for x, y in corners:
+            handle = self.canvas.create_rectangle(
+                x - handle_size,
+                y - handle_size,
+                x + handle_size,
+                y + handle_size,
+                fill="",
+                outline="#2196F3",
+                width=2,
+            )
+            self.handles.append(handle)
+            corner_marker = self.canvas.create_rectangle(
+                x - 3, y - 3, x + 3, y + 3, fill="red", outline="white", width=1
+            )
+            self.handles.append(corner_marker)
+            self.handles.append(
+                self.canvas.create_line(
+                    x - handle_size, y, x + handle_size, y, fill="yellow", width=1
+                )
+            )
+            self.handles.append(
+                self.canvas.create_line(
+                    x, y - handle_size, x, y + handle_size, fill="yellow", width=1
+                )
+            )
+
+    def get_corner_at_position(self, x, y):
+        """Determine which corner is near the cursor."""
+        corners = {
+            "nw": (self.x1, self.y1),
+            "ne": (self.x2, self.y1),
+            "sw": (self.x1, self.y2),
+            "se": (self.x2, self.y2),
+        }
+        for corner, (cx, cy) in corners.items():
+            if abs(x - cx) < self.resize_threshold:
+                if abs(y - cy) < self.resize_threshold:
+                    return corner
+        return None
+
+    def is_inside_box(self, x, y):
+        """Check if point is inside the box (vertically, as in the original)."""
+        return self.y1 < y < self.y2
+
+    def on_mouse_down(self, event):
+        """Handle mouse button press."""
+        self.drag_start_x = event.x
+        self.drag_start_y = event.y
+        corner = self.get_corner_at_position(event.x, event.y)
+        if corner:
+            self.dragging = True
+            self.drag_corner = corner
+            return
+        if self.is_inside_box(event.x, event.y):
+            self.dragging = True
+            self.drag_corner = "move"
+
+    def on_mouse_drag(self, event):
+        """Handle mouse drag."""
+        if not self.dragging:
+            return
+        dx = event.x - self.drag_start_x
+        dy = event.y - self.drag_start_y
+        if self.drag_corner == "move":
+            self.x1 += dx
+            self.y1 += dy
+            self.x2 += dx
+            self.y2 += dy
+        elif self.drag_corner == "nw":
+            self.x1 = event.x
+            self.y1 = event.y
+        elif self.drag_corner == "ne":
+            self.x2 = event.x
+            self.y1 = event.y
+        elif self.drag_corner == "sw":
+            self.x1 = event.x
+            self.y2 = event.y
+        elif self.drag_corner == "se":
+            self.x2 = event.x
+            self.y2 = event.y
+        if self.x1 > self.x2:
+            self.x1, self.x2 = self.x2, self.x1
+        if self.y1 > self.y2:
+            self.y1, self.y2 = self.y2, self.y1
+        self.update_box()
+        self.drag_start_x = event.x
+        self.drag_start_y = event.y
+
+    def on_mouse_up(self, event):
+        """Handle mouse button release."""
+        self.dragging = False
+        self.drag_corner = None
+
+    def on_mouse_move(self, event):
+        """Handle mouse movement."""
+        corner = self.get_corner_at_position(event.x, event.y)
+        if corner:
+            cursors = {
+                "se": "bottom_right_corner",
+                "sw": "bottom_left_corner",
+                "ne": "top_right_corner",
+                "nw": "top_left_corner",
+            }
+            self._set_cursor(cursors.get(corner, "cross"))
+            return
+        if self.is_inside_box(event.x, event.y):
+            self._set_cursor("fleur")
+            return
+        self._set_cursor("cross")
+
+    def update_box(self):
+        """Update box and label positions."""
+        self.canvas.coords(self.rect, self.x1, self.y1, self.x2, self.y2)
+        self.canvas.coords(
+            self.label, self.x1 + (self.x2 - self.x1) // 2, self.y1 - 20
+        )
+        self.create_handles()
+
+    def save_and_close(self):
+        """Save coordinates and close."""
+        coords = {
+            "x": int(self.x1),
+            "y": int(self.y1),
+            "width": int(self.x2 - self.x1),
+            "height": int(self.y2 - self.y1),
+        }
+        if self.callback:
+            self.callback(coords)
+        self.window.destroy()
+
+    def cancel(self):
+        """Close without saving."""
+        self.window.destroy()
+
+
+# --------------------------------------------------------------------------
+# Main GUI
+# --------------------------------------------------------------------------
+
+
+class MacroGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(APP_NAME)
+        self.root.geometry("400x235")
+        self.root.resizable(False, False)
+        self.root.attributes("-topmost", True)
+
+        self.is_running = False
+        self.change_area_enabled = False
+        self.area_selector = None
+        self.main_loop_thread = None
+        self._run_token = None
+        self.settings_file = get_settings_path()
+        self.hotkeys = dict(DEFAULT_HOTKEYS)
+        self.default_resolution = DEFAULT_RESOLUTION
+        self.default_fish_box = dict(DEFAULT_FISH_BOX)
+        self.fish_box = dict(DEFAULT_FISH_BOX)
+        self.rebinding_key = None
+
+        self._events = queue.Queue()
+        self._input = MouseDriver()
+        self._hotkeys = HotkeyService(self._events)
+
+        self.load_settings()
+        self.setup_gui()
+        self._hotkeys.set_bindings(self.hotkeys)
+        try:
+            self._hotkeys.start()
+        except Exception as exc:  # pragma: no cover - depends on TCC
+            messagebox.showwarning(
+                APP_NAME,
+                "Global hotkeys could not start.\n\n"
+                f"{exc}\n\n"
+                "Grant Accessibility permission to this app and restart it.",
+                parent=self.root,
+            )
+        self.root.protocol("WM_DELETE_WINDOW", self.exit_program)
+        self.root.after(40, self._poll_events)
+
+    # -- UI ---------------------------------------------------------------
+
+    def setup_gui(self):
+        main_frame = ttk.Frame(self.root, padding="20")
+        main_frame.grid(row=0, column=0, sticky="nsew")
+        header = ttk.Label(main_frame, text="Hotkeys", font=("Helvetica", 12, "bold"))
+        header.grid(row=0, column=0, columnspan=3, pady=(0, 15))
+
+        ttk.Label(main_frame, text="Start/Stop:", width=15).grid(
+            row=1, column=0, sticky=tk.W, pady=5
+        )
+        self.start_stop_label = ttk.Label(
+            main_frame,
+            text=self.hotkeys["start_stop"].upper(),
+            font=("Helvetica", 10, "bold"),
+            width=10,
+            relief=tk.SUNKEN,
+            anchor=tk.CENTER,
+        )
+        self.start_stop_label.grid(row=1, column=1, padx=5)
+        self.start_stop_btn = ttk.Button(
+            main_frame,
+            text="Rebind",
+            width=8,
+            command=lambda: self.start_rebind("start_stop"),
+        )
+        self.start_stop_btn.grid(row=1, column=2, padx=5)
+
+        ttk.Label(main_frame, text="Change Area:", width=15).grid(
+            row=2, column=0, sticky=tk.W, pady=5
+        )
+        self.change_area_label = ttk.Label(
+            main_frame,
+            text=self.hotkeys["change_area"].upper(),
+            font=("Helvetica", 10, "bold"),
+            width=10,
+            relief=tk.SUNKEN,
+            anchor=tk.CENTER,
+        )
+        self.change_area_label.grid(row=2, column=1, padx=5)
+        self.change_area_btn = ttk.Button(
+            main_frame,
+            text="Rebind",
+            width=8,
+            command=lambda: self.start_rebind("change_area"),
+        )
+        self.change_area_btn.grid(row=2, column=2, padx=5)
+
+        ttk.Label(main_frame, text="Exit:", width=15).grid(
+            row=3, column=0, sticky=tk.W, pady=5
+        )
+        self.exit_label = ttk.Label(
+            main_frame,
+            text=self.hotkeys["exit"].upper(),
+            font=("Helvetica", 10, "bold"),
+            width=10,
+            relief=tk.SUNKEN,
+            anchor=tk.CENTER,
+        )
+        self.exit_label.grid(row=3, column=1, padx=5)
+        self.exit_btn = ttk.Button(
+            main_frame,
+            text="Rebind",
+            width=8,
+            command=lambda: self.start_rebind("exit"),
+        )
+        self.exit_btn.grid(row=3, column=2, padx=5)
+
+        self.status_label = ttk.Label(
+            main_frame, text="Status: Stopped", foreground="red"
+        )
+        self.status_label.grid(row=4, column=0, columnspan=2, pady=(18, 0), sticky=tk.W)
+
+        ttk.Button(
+            main_frame, text="Setup…", width=8, command=self.show_help
+        ).grid(row=4, column=2, pady=(18, 0), sticky=tk.E)
+
+    def show_help(self):
+        text = (
+            "Before the macro can fish, macOS must allow three things:\n\n"
+            "1. Accessibility — global hotkeys and mouse clicks\n"
+            "2. Screen Recording — reading the fish bar pixels\n"
+            "3. Input Monitoring — seeing F1/F2/F3 presses\n\n"
+            "Open System Settings › Privacy & Security and enable this app "
+            "for all three. Then quit and reopen the macro.\n\n"
+            "Usage: stand in front of water, press CHANGE AREA (F2), drag the "
+            "box over the fishing bar so the top edge just touches the white "
+            "line, press ENTER, then press START/STOP (F1).\n\n"
+            "Turn off camera shake in the game, or detection will break."
+        )
+        answer = messagebox.askokcancel(
+            "Setup & Permissions",
+            text + "\n\nOpen the Accessibility pane now?",
+            parent=self.root,
+        )
+        if answer:
+            open_macos_privacy_pane("accessibility")
+
+    def _poll_events(self):
+        try:
+            while True:
+                kind, payload = self._events.get_nowait()
+                if kind == "action":
+                    self._handle_hotkey(payload)
+                elif kind == "rebind":
+                    self._apply_rebind(*payload)
+                elif kind == "error":
+                    token, message = payload
+                    if token is not self._run_token:
+                        continue
+                    self.is_running = False
+                    self.status_label.config(text="Status: Stopped", foreground="red")
+                    messagebox.showerror(APP_NAME, message, parent=self.root)
+        except queue.Empty:
+            pass
+        self.root.after(40, self._poll_events)
+
+    def _handle_hotkey(self, action):
+        if action == "start_stop":
+            self.toggle_start_stop()
+        elif action == "change_area":
+            self.toggle_change_area()
+        elif action == "exit":
+            self.exit_program()
+
+    # -- Hotkeys ----------------------------------------------------------
+
+    def start_rebind(self, key_name):
+        """Start the rebinding process for a specific hotkey."""
+        if self.rebinding_key is not None:
+            return
+        self.rebinding_key = key_name
+        label = {
+            "start_stop": self.start_stop_label,
+            "change_area": self.change_area_label,
+            "exit": self.exit_label,
+        }[key_name]
+        label.config(text="Press key...", foreground="blue")
+        for button in (self.start_stop_btn, self.change_area_btn, self.exit_btn):
+            button.config(state=tk.DISABLED)
+        self._hotkeys.begin_capture(key_name)
+
+    def _apply_rebind(self, key_name, new_key):
+        self.hotkeys[key_name] = new_key
+        label = {
+            "start_stop": self.start_stop_label,
+            "change_area": self.change_area_label,
+            "exit": self.exit_label,
+        }[key_name]
+        label.config(text=new_key.upper(), foreground="black")
+        for button in (self.start_stop_btn, self.change_area_btn, self.exit_btn):
+            button.config(state=tk.NORMAL)
+        self.rebinding_key = None
+        self._hotkeys.set_bindings(self.hotkeys)
+        self.save_settings()
+
+    def setup_hotkeys(self):
+        self._hotkeys.set_bindings(self.hotkeys)
+
+    # -- Start / area -----------------------------------------------------
+
+    def toggle_start_stop(self):
+        """Toggle the main loop on/off."""
+        self.is_running = not self.is_running
+        if self.is_running:
+            self.status_label.config(text="Status: Running", foreground="green")
+            # A stale loop may still be finishing its last sleep; the token
+            # makes it exit instead of overlapping with the new one.
+            self._run_token = object()
+            self.main_loop_thread = threading.Thread(
+                target=self.main_loop, args=(self._run_token,), daemon=True
+            )
+            self.main_loop_thread.start()
+            return
+        self.status_label.config(text="Status: Stopped", foreground="red")
+
+    def toggle_change_area(self):
+        """Toggle change area on/off - opens/closes the area selector."""
+        self.change_area_enabled = not self.change_area_enabled
+        if self.change_area_enabled:
+            log("Change Area: ON - Opening area selector...")
+            self.open_area_selector()
+            return
+        log("Change Area: OFF - Saving and closing area selector...")
+        selector = self.area_selector
+        if selector and selector.window.winfo_exists():
+            coords = {
+                "x": int(selector.x1),
+                "y": int(selector.y1),
+                "width": int(selector.x2 - selector.x1),
+                "height": int(selector.y2 - selector.y1),
+            }
+            self._store_fish_box(coords)
+            selector.window.destroy()
+            self.area_selector = None
+        self.change_area_enabled = False
+
+    def open_area_selector(self):
+        """Open the area selector with a frozen screenshot."""
+        if self.area_selector is not None:
+            return
+        try:
+            capture = ScreenCapture()
+            try:
+                screenshot = capture.grab_full()
+            finally:
+                capture.close()
+        except Exception as exc:
+            self.change_area_enabled = False
+            messagebox.showerror(
+                APP_NAME,
+                "Could not capture the screen.\n\n"
+                f"{exc}\n\n"
+                "Grant Screen Recording permission to this app in "
+                "System Settings › Privacy & Security, then restart it.",
+                parent=self.root,
+            )
+            return
+        self.area_selector = SingleBoxSelector(
+            self.root, screenshot, self.fish_box, "Fish Box", self.on_area_selected
+        )
+
+    def close_area_selector(self):
+        """Close the area selector without saving."""
+        if self.area_selector and self.area_selector.window.winfo_exists():
+            self.area_selector.window.destroy()
+        self.area_selector = None
+        self.change_area_enabled = False
+
+    def on_area_selected(self, coords):
+        """Callback when area is selected and saved."""
+        self._store_fish_box(coords)
+        self.area_selector = None
+        self.change_area_enabled = False
+
+    def _store_fish_box(self, coords):
+        self.fish_box = coords
+        self.save_settings()
+        log(
+            "Fish Box saved: x={x}, y={y}, width={width}, height={height}".format(
+                **coords
+            )
+        )
+
+    # -- Detection loop ---------------------------------------------------
+
+    def is_white_with_tolerance(self, r, g, b, tolerance=3):
+        """Check if pixel is white within tolerance."""
+        return is_white_with_tolerance(r, g, b, tolerance)
+
+    def _cast_rod(self):
+        """Cast the fishing rod by holding left click briefly."""
+        log("Casting rod...")
+        self._input.press()
+        time.sleep(0.5)
+        self._input.release()
+        log("Rod cast!")
+
+    def main_loop(self, token=None):
+        """Main loop that runs when Start/Stop is active."""
+        log("Main loop started")
+        offset = None
+        calibrated = False
+        last_line_found_time = time.time()
+        fishing_state = "idle"
+        last_status = 0.0
+
+        capture = None
+        try:
+            self._cast_rod()
+            fishing_state = "waiting_for_line"
+            last_line_found_time = time.time()
+            capture = ScreenCapture()
+
+            while self.is_running and self._run_token is token:
+                img = capture.grab(self.fish_box)
+                line_x = find_line_x(img)
+                found_line = line_x is not None
+
+                if not found_line:
+                    if fishing_state == "waiting_for_line":
+                        elapsed = time.time() - last_line_found_time
+                        if elapsed > 20:
+                            log(
+                                f"No line detected for {elapsed:.1f}s "
+                                "- clicking once then recasting..."
+                            )
+                            log("Recasting...")
+                            self._cast_rod()
+                            fishing_state = "waiting_for_line"
+                            last_line_found_time = time.time()
+                            calibrated = False
+                            offset = None
+                    elif fishing_state == "tracking":
+                        log("Line disappeared - fish caught! Waiting 500ms...")
+                        time.sleep(1.5)
+                        log("Recasting...")
+                        self._cast_rod()
+                        fishing_state = "waiting_for_line"
+                        last_line_found_time = time.time()
+                        calibrated = False
+                        offset = None
+                    self._input.release()
+                    continue
+
+                if fishing_state == "waiting_for_line":
+                    log("Line detected! Starting to track...")
+                    fishing_state = "tracking"
+                last_line_found_time = time.time()
+
+                left_bar_pos, right_bar_pos = find_bar_bounds(img)
+                found_bar = right_bar_pos is not None
+
+                if found_bar and not calibrated:
+                    log("Calibrating bar offset...")
+                    if left_bar_pos is not None:
+                        width = right_bar_pos - left_bar_pos
+                        offset = width // 2
+                        calibrated = True
+                        log(
+                            f"Calibrated - Left: {left_bar_pos}, "
+                            f"Right: {right_bar_pos}, Width: {width}, "
+                            f"Offset: {offset}"
+                        )
+
+                bar_x = None
+                if found_bar and calibrated:
+                    bar_x = self.fish_box["x"] + right_bar_pos - offset
+
+                if found_bar and calibrated and bar_x is not None:
+                    if bar_x < line_x:
+                        self._input.press()
+                    elif bar_x >= line_x:
+                        self._input.release()
+                else:
+                    self._input.release()
+
+                now = time.time()
+                if now - last_status >= 0.5:
+                    last_status = now
+                    log(f"Line: {line_x} | Bar: {bar_x if bar_x is not None else 'Not found'}")
+        except Exception as exc:  # pragma: no cover - depends on TCC
+            log(f"Main loop error: {exc}")
+            self._input.release()
+            if self._run_token is token:
+                self.is_running = False
+            self._events.put(
+                (
+                    "error",
+                    (
+                        token,
+                        "The fishing loop stopped:\n\n"
+                        f"{exc}\n\n"
+                        "If this mentions screen capture, grant Screen Recording "
+                        "permission and restart the macro.",
+                    ),
+                )
+            )
+        finally:
+            self._input.release()
+            if capture is not None:
+                capture.close()
+            log("Main loop stopped")
+
+    # -- Settings ---------------------------------------------------------
+
+    def load_settings(self):
+        """Load settings from file (migrating an old in-place file on macOS)."""
+        path = get_settings_path()
+        if not os.path.exists(path):
+            legacy = legacy_settings_path()
+            if legacy and os.path.abspath(legacy) != os.path.abspath(path):
+                try:
+                    shutil.copyfile(legacy, path)
+                    log(f"Migrated settings from {legacy}")
+                except OSError:
+                    pass
+        self.settings_file = path
+
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                self.hotkeys = _sanitise_hotkeys(data.get("hotkeys", self.hotkeys))
+                box = data.get("fish_box", self.fish_box)
+                self.fish_box = _sanitise_box(box, self.fish_box)
+                log(f"Settings loaded from {path}")
+            except Exception as exc:
+                log(f"Error loading settings: {exc}")
+            return
+
+        log("First launch detected - scaling default fish box to current resolution...")
+        self.scale_fish_box_to_resolution()
+        self.save_settings()
+
+    def scale_fish_box_to_resolution(self):
+        """Scale the fish box from default resolution to current resolution."""
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        default_width, default_height = self.default_resolution
+        scale_x = screen_width / default_width
+        scale_y = screen_height / default_height
+        self.fish_box = {
+            "x": int(self.default_fish_box["x"] * scale_x),
+            "y": int(self.default_fish_box["y"] * scale_y),
+            "width": int(self.default_fish_box["width"] * scale_x),
+            "height": int(self.default_fish_box["height"] * scale_y),
+        }
+        log(
+            f"Scaled from {default_width}x{default_height} to "
+            f"{screen_width}x{screen_height}"
+        )
+        log(
+            "Fish Box: x={x}, y={y}, width={width}, height={height}".format(
+                **self.fish_box
+            )
+        )
+
+    def save_settings(self):
+        """Save settings to file."""
+        try:
+            with open(self.settings_file, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {"fish_box": self.fish_box, "hotkeys": self.hotkeys},
+                    fh,
+                    indent=4,
+                )
+            log(f"Settings saved to {self.settings_file}")
+        except Exception as exc:
+            log(f"Error saving settings: {exc}")
+
+    def exit_program(self):
+        """Exit the program."""
+        self.is_running = False
+        self.save_settings()
+        self._hotkeys.stop()
+        self._input.release()
+        try:
+            self.root.quit()
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+
+def _sanitise_hotkeys(raw) -> dict:
+    hotkeys = dict(DEFAULT_HOTKEYS)
+    if isinstance(raw, dict):
+        for action in hotkeys:
+            value = raw.get(action)
+            if isinstance(value, str) and value.strip():
+                hotkeys[action] = value.strip().lower()
+    return hotkeys
+
+
+def _sanitise_box(raw, fallback) -> dict:
+    if not isinstance(raw, dict):
+        return dict(fallback)
+    try:
+        box = {key: int(raw[key]) for key in ("x", "y", "width", "height")}
+    except (KeyError, TypeError, ValueError):
+        return dict(fallback)
+    if box["width"] <= 0 or box["height"] <= 0:
+        return dict(fallback)
+    return box
+
+
+# --------------------------------------------------------------------------
+# Startup
+# --------------------------------------------------------------------------
+
+
+def check_first_launch_and_terms(root):
+    """Check if this is first launch and show terms if needed."""
+    settings_file = get_settings_path()
+    if os.path.exists(settings_file):
+        return True, False
+
+    log("First launch detected - showing Terms of Use...")
+    result = messagebox.askokcancel(
+        "Terms of Use - King Legacy Fishing Macro",
+        TERMS_TEXT,
+        icon="info",
+        parent=root,
+    )
+    if result:
+        log("Terms accepted!")
+        return True, True
+    log("Terms declined. Exiting...")
+    return False, False
+
+
+def _auto_subscribe():
+    """Opt-in only: the original first-launch YouTube subscribe sequence."""
+    log("Opening YouTube channel in browser...")
+    webbrowser.open(YOUTUBE_URL)
+    time.sleep(4)
+    try:
+        from pynput import keyboard as pkb
+
+        controller = pkb.Controller()
+        controller.press(pkb.Key.tab)
+        controller.release(pkb.Key.tab)
+        time.sleep(0.2)
+        controller.press(pkb.Key.tab)
+        controller.release(pkb.Key.tab)
+        time.sleep(0.2)
+        controller.press(pkb.Key.enter)
+        controller.release(pkb.Key.enter)
+        time.sleep(0.5)
+        combo = pkb.Key.cmd if IS_MAC else pkb.Key.ctrl
+        with controller.pressed(combo):
+            controller.press("w")
+            controller.release("w")
+        log("Subscribe sequence executed.")
+    except Exception as exc:
+        log(f"Auto-subscribe error: {exc}")
+
+
+def main():
+    global _LOG_PATH
+    if IS_MAC:
+        log_dir = os.path.join(os.path.expanduser("~"), "Library", "Logs")
+        os.makedirs(log_dir, exist_ok=True)
+        _LOG_PATH = os.path.join(log_dir, "KingLegacyFishMacro.log")
+
+    if IS_WIN:
+        # Keep the original DPI behaviour on Windows; harmless no-op elsewhere.
+        import ctypes
+
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+    root = tk.Tk()
+    root.withdraw()
+
+    terms_accepted, is_first_launch = check_first_launch_and_terms(root)
+    if not terms_accepted:
+        root.destroy()
+        sys.exit(0)
+
+    root.deiconify()
+
+    if is_first_launch and AUTO_SUBSCRIBE:
+        try:
+            _auto_subscribe()
+        except Exception as exc:
+            log(f"Auto-subscribe error: {exc}")
+
+    MacroGUI(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

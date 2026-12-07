@@ -1,0 +1,53 @@
+name: build-macos
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            label: arm64
+          - runner: macos-15-intel
+            label: x86_64
+            optional: true
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.optional || false }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # actions/setup-python builds on macOS may lack tkinter; Homebrew's
+      # python@3.12 + python-tk@3.12 is a reliable Tk-enabled Python.
+      - name: Install Tk-enabled Python
+        run: brew install python@3.12 python-tk@3.12
+
+      - name: Unit tests
+        run: |
+          PY="$(brew --prefix python@3.12)/bin/python3.12"
+          "$PY" -m venv .build/test-venv
+          .build/test-venv/bin/pip install --quiet numpy pillow
+          .build/test-venv/bin/python -m unittest discover -s tests -v
+
+      - name: Build .app and .dmg
+        run: |
+          PYTHON="$(brew --prefix python@3.12)/bin/python3.12" ./build_macos.sh
+
+      - name: Package .app for upload
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            "dist/King Legacy Fish Macro.app" \
+            "dist/KingLegacyFishMacro-${{ matrix.label }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KingLegacyFishMacro-${{ matrix.label }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          if-no-files-found: error
