@@ -139,6 +139,9 @@ Settings file:
 
 ## Caveats
 
+* pynput's macOS keyboard backend calls Carbon TIS/TSM APIs from its listener
+  thread; macOS 26+ hard-kills that with SIGTRAP. Since v1.0.2 the keyboard
+  layout is computed once on the main thread at startup and cached.
 * Built and unit-tested, but the `.app` itself could only be produced on a Mac;
   this repo was assembled on Linux, where PyInstaller cannot target macOS.
 * Roblox's anti-cheat and macOS TCC can both refuse synthetic input. If clicks

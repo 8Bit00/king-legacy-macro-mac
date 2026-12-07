@@ -145,5 +145,49 @@ class LogSafetyTests(unittest.TestCase):
         self.assertIn("hello", buf.getvalue())
 
 
+class MacosTisPatchTests(unittest.TestCase):
+    """pynput's darwin backend calls Carbon TIS APIs from its listener thread,
+    which macOS 26+ forbids (SIGTRAP). The patch must compute the keycode
+    context on the main thread once and serve the cached value afterwards."""
+
+    def test_patch_precomputes_once_and_serves_cache(self):
+        import contextlib
+
+        calls = {"n": 0}
+
+        @contextlib.contextmanager
+        def real_keycode_context():
+            calls["n"] += 1
+            yield ("KEYBOARD_TYPE", "LAYOUT_DATA")
+
+        util_darwin = types.ModuleType("pynput._util.darwin")
+        util_darwin.keycode_context = real_keycode_context
+        kbd_darwin = types.ModuleType("pynput.keyboard._darwin")
+        kbd_darwin.keycode_context = real_keycode_context
+
+        util_pkg = types.ModuleType("pynput._util")
+        util_pkg.darwin = util_darwin
+        kbd_pkg = types.ModuleType("pynput.keyboard")
+        kbd_pkg._darwin = kbd_darwin
+
+        modules = {
+            "pynput._util": util_pkg,
+            "pynput._util.darwin": util_darwin,
+            "pynput.keyboard": kbd_pkg,
+            "pynput.keyboard._darwin": kbd_darwin,
+        }
+        with mock.patch.object(klfm, "log"), mock.patch.dict(sys.modules, modules):
+            klfm._patch_pynput_macos_tis()
+
+        # The TIS round-trip happened exactly once (on the "main" thread).
+        self.assertEqual(calls["n"], 1)
+        # Both namespaces now serve the cached context without new TIS calls.
+        with kbd_darwin.keycode_context() as ctx:
+            self.assertEqual(ctx, ("KEYBOARD_TYPE", "LAYOUT_DATA"))
+        with util_darwin.keycode_context() as ctx:
+            self.assertEqual(ctx, ("KEYBOARD_TYPE", "LAYOUT_DATA"))
+        self.assertEqual(calls["n"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

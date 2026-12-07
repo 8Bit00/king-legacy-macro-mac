@@ -282,6 +282,35 @@ class ScreenCapture:
             pass
 
 
+def _patch_pynput_macos_tis():
+    """Install a compatibility patch for pynput on macOS 26+.
+
+    pynput's darwin keyboard backend calls Carbon TIS/TSM APIs
+    (TISCopyCurrentKeyboardInputSource / TISGetInputSourceProperty) from its
+    event-listener thread to build a keycode context. macOS 26+ asserts those
+    APIs must be called on the main thread and kills the process with SIGTRAP
+    (dispatch_assert_queue_fail inside TSMGetInputSourceProperty). We compute
+    the context once here, on the main thread, and replace pynput's
+    ``keycode_context`` with a cached version for the listener threads.
+    """
+    import contextlib
+
+    from pynput._util import darwin as _util_darwin
+    from pynput.keyboard import _darwin as _kbd_darwin
+
+    # Run the TIS calls once, on the main thread, where macOS allows them.
+    with _kbd_darwin.keycode_context() as context:
+        cached = context
+
+    @contextlib.contextmanager
+    def _cached_keycode_context():
+        yield cached
+
+    _kbd_darwin.keycode_context = _cached_keycode_context
+    _util_darwin.keycode_context = _cached_keycode_context
+    log("pynput macOS TIS patch installed (keyboard context cached on main thread)")
+
+
 class HotkeyService:
     """Global hotkeys on a background pynput listener.
 
@@ -611,6 +640,11 @@ class MacroGUI:
         self.rebinding_key = None
 
         self._events = queue.Queue()
+        if IS_MAC:
+            try:
+                _patch_pynput_macos_tis()
+            except Exception as exc:  # pragma: no cover - depends on pynput internals
+                log(f"Could not install pynput macOS patch: {exc}")
         self._input = MouseDriver()
         self._hotkeys = HotkeyService(self._events)
 
