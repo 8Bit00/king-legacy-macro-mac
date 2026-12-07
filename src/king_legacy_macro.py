@@ -95,8 +95,19 @@ _LOG_PATH = None
 
 
 def log(message: str) -> None:
-    """Print to stdout and (when configured) append to a log file."""
-    print(message, flush=True)
+    """Print to the console (if one exists) and append to the log file.
+
+    In a PyInstaller ``console=False`` (windowed) build on macOS/Windows,
+    ``sys.stdout``/``sys.stderr`` are ``None``, so every write must be
+    guarded - a bare ``print()`` there raises AttributeError and kills the
+    app instantly.
+    """
+    stream = getattr(sys, "stdout", None) or getattr(sys, "stderr", None)
+    if stream is not None:
+        try:
+            print(message, file=stream, flush=True)
+        except Exception:  # pragma: no cover - closed/redirected streams
+            pass
     if not _LOG_PATH:
         return
     try:
@@ -1141,9 +1152,28 @@ def main():
     global _LOG_PATH
     if IS_MAC:
         log_dir = os.path.join(os.path.expanduser("~"), "Library", "Logs")
-        os.makedirs(log_dir, exist_ok=True)
-        _LOG_PATH = os.path.join(log_dir, "KingLegacyFishMacro.log")
+        try:
+            os.makedirs(log_dir, exist_ok=True)
+            _LOG_PATH = os.path.join(log_dir, "KingLegacyFishMacro.log")
+        except OSError:  # pragma: no cover
+            _LOG_PATH = None
 
+    # Log crashes from worker threads too.
+    threading.excepthook = lambda args: log(
+        f"Unhandled exception in thread {args.thread}: {args.exc_value!r}"
+    )
+
+    try:
+        _run_app()
+    except SystemExit:
+        raise
+    except Exception as exc:  # pragma: no cover - only on real failures
+        _report_fatal(exc)
+        raise
+
+
+def _run_app():
+    log("Starting King Legacy Fish Macro...")
     if IS_WIN:
         # Keep the original DPI behaviour on Windows; harmless no-op elsewhere.
         import ctypes
@@ -1172,8 +1202,31 @@ def main():
         except Exception as exc:
             log(f"Auto-subscribe error: {exc}")
 
+    log("Creating main window...")
     MacroGUI(root)
+    log("Entering main loop")
     root.mainloop()
+    log("Main loop exited")
+
+
+def _report_fatal(exc):
+    """Last-chance error reporting for a windowed (console-less) app."""
+    import traceback
+
+    log(f"FATAL startup error: {traceback.format_exc()}")
+    try:
+        dialog = tk.Tk()
+        dialog.withdraw()
+        messagebox.showerror(
+            APP_NAME,
+            "The app stopped unexpectedly:\n\n"
+            f"{exc}\n\n"
+            "Details were written to:\n"
+            "~/Library/Logs/KingLegacyFishMacro.log",
+        )
+        dialog.destroy()
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

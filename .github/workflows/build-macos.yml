@@ -22,10 +22,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # actions/setup-python builds on macOS may lack tkinter; Homebrew's
-      # python@3.12 + python-tk@3.12 is a reliable Tk-enabled Python.
+      # The runner image pre-links python.org binaries into /usr/local/bin,
+      # so `brew link` for python@3.12 fails. The keg path works regardless.
       - name: Install Tk-enabled Python
-        run: brew install python@3.12 python-tk@3.12
+        run: |
+          brew install python@3.12 python-tk@3.12 || true
+          PY="$(brew --prefix python@3.12)/bin/python3.12"
+          "$PY" -c "import tkinter; print('tkinter', tkinter.TkVersion)"
 
       - name: Unit tests
         run: |

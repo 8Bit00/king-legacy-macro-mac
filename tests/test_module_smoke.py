@@ -6,10 +6,12 @@ box without Tk libraries installed. Only the pure helpers are exercised.
 """
 
 import importlib
+import io
 import os
 import sys
 import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -123,6 +125,24 @@ class KeyMappingTests(unittest.TestCase):
         self.assertIs(klfm.pynput_key_from_name(FakePkb, "f1"), FakePkb.Key.f1)
         self.assertEqual(klfm.pynput_key_from_name(FakePkb, "b").char, "b")
         self.assertIsNone(klfm.pynput_key_from_name(FakePkb, "not-a-key"))
+
+
+class LogSafetyTests(unittest.TestCase):
+    """Regression test for the v1.0.0 crash: PyInstaller windowed builds have
+    sys.stdout/sys.stderr set to None, so log() must never call print() on a
+    missing stream."""
+
+    def test_log_survives_none_streams(self):
+        with mock.patch.object(sys, "stdout", None), mock.patch.object(
+            sys, "stderr", None
+        ):
+            klfm.log("this must not raise")
+
+    def test_log_writes_to_stream_when_available(self):
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            klfm.log("hello")
+        self.assertIn("hello", buf.getvalue())
 
 
 if __name__ == "__main__":
