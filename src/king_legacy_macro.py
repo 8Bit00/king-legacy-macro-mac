@@ -20,15 +20,22 @@ a display (see tests/test_vision.py).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import platform
+import plistlib
 import queue
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.request
 import webbrowser
+import zipfile
 
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -44,6 +51,12 @@ from klfm_vision import find_bar_bounds, find_line_x, is_white_with_tolerance
 APP_NAME = "King Legacy Fish Macro"
 APP_DIR_NAME = "KingLegacyFishMacro"
 SETTINGS_FILENAME = "KingLegacySettings.txt"
+
+APP_VERSION_FALLBACK = "1.0.4"
+GITHUB_REPO = "8Bit00/king-legacy-macro-mac"
+UPDATE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+
+MODIFIER_KEY_NAMES = {"shift", "ctrl", "alt", "cmd", "caps_lock"}
 
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform == "win32"
@@ -115,6 +128,29 @@ def log(message: str) -> None:
             fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
     except OSError:
         pass
+
+
+def current_version() -> str:
+    """The bundle's version, falling back to the constant when run from source."""
+    if getattr(sys, "frozen", False):
+        try:
+            info_path = os.path.join(os.path.dirname(sys.executable), "..", "Info.plist")
+            with open(info_path, "rb") as fh:
+                version = plistlib.load(fh).get("CFBundleShortVersionString")
+            if version:
+                return str(version)
+        except Exception:
+            pass
+    return APP_VERSION_FALLBACK
+
+
+def version_tuple(text) -> tuple:
+    """'v1.2.3' -> (1, 2, 3), tolerant of suffixes like '1.0.4-beta'."""
+    parts = []
+    for chunk in str(text).strip().lstrip("vV").split("."):
+        digits = "".join(ch for ch in chunk if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
 
 
 # --------------------------------------------------------------------------
@@ -328,6 +364,132 @@ def tk_keysym_to_name(keysym: str):
     if ks.startswith("f") and ks[1:].isdigit():
         return ks
     return None
+
+
+class UpdateChecker:
+    """Checks GitHub Releases for a newer version and downloads the matching app.
+
+    Results are delivered through the GUI event queue:
+      ("update_none", tag), ("update_available", info),
+      ("update_ready", info), ("update_error", message)
+    """
+
+    def __init__(self, events: "queue.Queue"):
+        self._events = events
+        self._busy = False
+        self._lock = threading.Lock()
+
+    def check(self, interactive: bool = False) -> None:
+        with self._lock:
+            if self._busy:
+                return
+            self._busy = True
+        threading.Thread(
+            target=self._check, args=(interactive,), daemon=True
+        ).start()
+
+    def _check(self, interactive: bool) -> None:
+        try:
+            request = urllib.request.Request(
+                UPDATE_API,
+                headers={
+                    "User-Agent": f"KingLegacyFishMacro/{current_version()}",
+                    "Accept": "application/vnd.github+json",
+                },
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                release = json.load(response)
+
+            tag = release.get("tag_name", "")
+            log(f"Update check: latest={tag!r} current={current_version()!r}")
+            if version_tuple(tag) <= version_tuple(current_version()):
+                if interactive:
+                    self._events.put(("update_none", tag))
+                return
+
+            version = tag.lstrip("vV")
+            arch = "arm64" if platform.machine() == "arm64" else "x86_64"
+            zip_name = f"KingLegacyFishMacro-{version}-{arch}.zip"
+            sha_name = f"KingLegacyFishMacro-{version}-sha256.txt"
+            assets = {
+                asset.get("name"): asset.get("browser_download_url")
+                for asset in release.get("assets", [])
+            }
+            if zip_name not in assets:
+                self._events.put(
+                    (
+                        "update_error",
+                        f"Release {tag} has no {zip_name} asset for this Mac.",
+                    )
+                )
+                return
+            self._events.put(
+                (
+                    "update_available",
+                    {
+                        "tag": tag,
+                        "version": version,
+                        "zip_name": zip_name,
+                        "zip_url": assets[zip_name],
+                        "sha_url": assets.get(sha_name),
+                        "page": release.get("html_url", ""),
+                    },
+                )
+            )
+        except Exception as exc:
+            log(f"Update check failed: {exc}")
+            if interactive:
+                self._events.put(("update_error", f"Could not check for updates:\n{exc}"))
+        finally:
+            with self._lock:
+                self._busy = False
+
+    def download(self, info: dict) -> None:
+        threading.Thread(target=self._download, args=(info,), daemon=True).start()
+
+    def _download(self, info: dict) -> None:
+        try:
+            workdir = tempfile.mkdtemp(prefix="klfm-update-")
+            archive = os.path.join(workdir, info["zip_name"])
+            log(f"Downloading update {info['tag']} -> {archive}")
+            with urllib.request.urlopen(info["zip_url"], timeout=60) as response:
+                with open(archive, "wb") as fh:
+                    shutil.copyfileobj(response, fh)
+
+            expected = self._expected_sha(info)
+            if not expected:
+                raise RuntimeError("release has no matching checksum")
+            with open(archive, "rb") as fh:
+                actual = hashlib.sha256(fh.read()).hexdigest()
+            if actual != expected:
+                raise RuntimeError("checksum mismatch, refusing to install")
+            log("Update checksum verified")
+
+            with zipfile.ZipFile(archive) as zf:
+                zf.extractall(workdir)
+            app_path = os.path.join(workdir, "King Legacy Fish Macro.app")
+            if not os.path.isdir(app_path):
+                raise RuntimeError("archive did not contain the app bundle")
+            info = dict(info, app=app_path, temp=workdir)
+            self._events.put(("update_ready", info))
+        except Exception as exc:
+            log(f"Update download failed: {exc}")
+            self._events.put(("update_error", f"Update failed:\n{exc}"))
+
+    @staticmethod
+    def _expected_sha(info: dict):
+        if not info.get("sha_url"):
+            return None
+        request = urllib.request.Request(
+            info["sha_url"], headers={"User-Agent": "KingLegacyFishMacro"}
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            text = response.read().decode("utf-8", "replace")
+        for line in text.splitlines():
+            bits = line.split()
+            if len(bits) == 2 and bits[1].lstrip("*") == info["zip_name"]:
+                return bits[0].lower()
+        return None
 
 
 class MouseDriver:
@@ -771,7 +933,6 @@ class MacroGUI:
     def __init__(self, root):
         self.root = root
         self.root.title(APP_NAME)
-        self.root.geometry("400x300")
         self.root.resizable(False, False)
         self.root.attributes("-topmost", True)
 
@@ -786,6 +947,7 @@ class MacroGUI:
         self.default_fish_box = dict(DEFAULT_FISH_BOX)
         self.fish_box = dict(DEFAULT_FISH_BOX)
         self.rebinding_key = None
+        self.app_version = current_version()
 
         self._events = queue.Queue()
         if IS_MAC:
@@ -795,9 +957,12 @@ class MacroGUI:
                 log(f"Could not install pynput macOS patch: {exc}")
         self._input = MouseDriver()
         self._hotkeys = HotkeyService(self._events)
+        self._updates = UpdateChecker(self._events)
 
         self.load_settings()
         self.setup_gui()
+        self.root.update_idletasks()
+        self.root.minsize(self.root.winfo_reqwidth(), self.root.winfo_reqheight())
         self._hotkeys.set_bindings(self.hotkeys)
         try:
             self._hotkeys.start()
@@ -812,84 +977,94 @@ class MacroGUI:
         self.root.protocol("WM_DELETE_WINDOW", self.exit_program)
         self.root.bind("<KeyPress>", self._on_tk_keypress)
         self.root.after(40, self._poll_events)
-        self.root.after(800, self._check_permissions)
+        self.root.after(1500, self._check_permissions)
+        self.root.after(3000, lambda: self._updates.check(interactive=False))
 
     # -- UI ---------------------------------------------------------------
 
     def setup_gui(self):
-        main_frame = ttk.Frame(self.root, padding="20")
+        main_frame = ttk.Frame(self.root, padding="18")
         main_frame.grid(row=0, column=0, sticky="nsew")
+        main_frame.grid_columnconfigure(0, weight=1)
         header = ttk.Label(main_frame, text="Hotkeys", font=("Helvetica", 12, "bold"))
-        header.grid(row=0, column=0, columnspan=3, pady=(0, 15))
+        header.grid(row=0, column=0, columnspan=3, pady=(0, 12))
 
-        ttk.Label(main_frame, text="Start/Stop:", width=15).grid(
+        ttk.Label(main_frame, text="Start/Stop:").grid(
             row=1, column=0, sticky=tk.W, pady=5
         )
         self.start_stop_label = ttk.Label(
             main_frame,
             text=self.hotkeys["start_stop"].upper(),
             font=("Helvetica", 10, "bold"),
-            width=10,
+            width=9,
             relief=tk.SUNKEN,
             anchor=tk.CENTER,
         )
-        self.start_stop_label.grid(row=1, column=1, padx=5)
+        self.start_stop_label.grid(row=1, column=1, padx=8)
         self.start_stop_btn = ttk.Button(
             main_frame,
             text="Rebind",
-            width=8,
+            width=7,
             command=lambda: self.start_rebind("start_stop"),
         )
-        self.start_stop_btn.grid(row=1, column=2, padx=5)
+        self.start_stop_btn.grid(row=1, column=2, padx=2)
 
-        ttk.Label(main_frame, text="Change Area:", width=15).grid(
+        ttk.Label(main_frame, text="Change Area:").grid(
             row=2, column=0, sticky=tk.W, pady=5
         )
         self.change_area_label = ttk.Label(
             main_frame,
             text=self.hotkeys["change_area"].upper(),
             font=("Helvetica", 10, "bold"),
-            width=10,
+            width=9,
             relief=tk.SUNKEN,
             anchor=tk.CENTER,
         )
-        self.change_area_label.grid(row=2, column=1, padx=5)
+        self.change_area_label.grid(row=2, column=1, padx=8)
         self.change_area_btn = ttk.Button(
             main_frame,
             text="Rebind",
-            width=8,
+            width=7,
             command=lambda: self.start_rebind("change_area"),
         )
-        self.change_area_btn.grid(row=2, column=2, padx=5)
+        self.change_area_btn.grid(row=2, column=2, padx=2)
 
-        ttk.Label(main_frame, text="Exit:", width=15).grid(
+        ttk.Label(main_frame, text="Exit:").grid(
             row=3, column=0, sticky=tk.W, pady=5
         )
         self.exit_label = ttk.Label(
             main_frame,
             text=self.hotkeys["exit"].upper(),
             font=("Helvetica", 10, "bold"),
-            width=10,
+            width=9,
             relief=tk.SUNKEN,
             anchor=tk.CENTER,
         )
-        self.exit_label.grid(row=3, column=1, padx=5)
+        self.exit_label.grid(row=3, column=1, padx=8)
         self.exit_btn = ttk.Button(
             main_frame,
             text="Rebind",
-            width=8,
+            width=7,
             command=lambda: self.start_rebind("exit"),
         )
-        self.exit_btn.grid(row=3, column=2, padx=5)
+        self.exit_btn.grid(row=3, column=2, padx=2)
 
         self.status_label = ttk.Label(
             main_frame, text="Status: Stopped", foreground="red"
         )
-        self.status_label.grid(row=4, column=0, columnspan=2, pady=(18, 0), sticky=tk.W)
+        self.status_label.grid(row=4, column=0, columnspan=2, pady=(16, 0), sticky=tk.W)
 
+        tools = ttk.Frame(main_frame)
+        tools.grid(row=4, column=2, pady=(16, 0), sticky=tk.E)
+        ttk.Button(tools, text="Setup…", width=7, command=self.show_help).grid(
+            row=0, column=0, padx=(0, 4)
+        )
         ttk.Button(
-            main_frame, text="Setup…", width=8, command=self.show_help
-        ).grid(row=4, column=2, pady=(18, 0), sticky=tk.E)
+            tools,
+            text="Updates",
+            width=8,
+            command=lambda: self._updates.check(interactive=True),
+        ).grid(row=0, column=1)
 
         # Direct controls: these also work when global hotkeys are blocked by
         # macOS permissions (the hotkeys stay available as shortcuts).
@@ -905,8 +1080,20 @@ class MacroGUI:
             row=0, column=2, padx=4
         )
 
-    def show_help(self):
+    def _permission_status(self):
+        """Permissions, with the live event-tap result taking precedence.
+
+        AXIsProcessTrusted() can report stale/False results (especially after
+        an update changes the ad-hoc signature) even when the hotkey tap is
+        actually working, so a trusted listener overrides it.
+        """
         status = macos_permissions()
+        if self._hotkeys.is_trusted is True:
+            status["accessibility"] = True
+        return status
+
+    def show_help(self):
+        status = self._permission_status()
         lines, missing = permission_lines(status)
         status_text = "\n".join(lines) if lines else "Permission status unavailable."
 
@@ -935,7 +1122,7 @@ class MacroGUI:
         """Warn once at startup when macOS is blocking the macro."""
         if not IS_MAC:
             return
-        status = macos_permissions()
+        status = self._permission_status()
         lines, missing = permission_lines(status)
         log("macOS permissions: " + (", ".join(lines) if lines else "unknown"))
         log(f"Global hotkey listener trusted: {self._hotkeys.is_trusted}")
@@ -960,7 +1147,7 @@ class MacroGUI:
 
     def _recheck_permissions(self):
         """Pick up permissions granted while the app is running."""
-        _lines, missing = permission_lines(macos_permissions())
+        _lines, missing = permission_lines(self._permission_status())
         if missing:
             self.root.after(5000, self._recheck_permissions)
             return
@@ -971,13 +1158,7 @@ class MacroGUI:
             self._hotkeys.set_bindings(self.hotkeys)
         except Exception as exc:  # pragma: no cover
             log(f"Could not restart hotkey listener: {exc}")
-        messagebox.showinfo(
-            APP_NAME,
-            "Permissions granted — hotkeys are now active.\n\n"
-            "If Screen Recording was just enabled, reopen the app before "
-            "starting the macro.",
-            parent=self.root,
-        )
+        log("Hotkeys re-enabled automatically")
 
     def _on_tk_keypress(self, event):
         """Capture a rebind key while the macro window itself has focus.
@@ -1008,6 +1189,18 @@ class MacroGUI:
                     self.is_running = False
                     self.status_label.config(text="Status: Stopped", foreground="red")
                     messagebox.showerror(APP_NAME, message, parent=self.root)
+                elif kind == "update_none":
+                    messagebox.showinfo(
+                        APP_NAME,
+                        f"You're up to date (v{self.app_version}).",
+                        parent=self.root,
+                    )
+                elif kind == "update_available":
+                    self._prompt_update(payload)
+                elif kind == "update_ready":
+                    self._install_update(payload)
+                elif kind == "update_error":
+                    messagebox.showwarning(APP_NAME, payload, parent=self.root)
         except queue.Empty:
             pass
         self.root.after(40, self._poll_events)
@@ -1020,6 +1213,81 @@ class MacroGUI:
             self.toggle_change_area()
         elif action == "exit":
             self.exit_program()
+
+    # -- Updates ----------------------------------------------------------
+
+    def _prompt_update(self, info):
+        log(f"Update available: {info['tag']} ({info['zip_name']})")
+        answer = messagebox.askyesno(
+            APP_NAME,
+            f"Version {info['version']} is available "
+            f"(you have {self.app_version}).\n\n"
+            "Download and install it now? The app will restart.\n\n"
+            "macOS may ask you to re-grant Accessibility, Input Monitoring and "
+            "Screen Recording after the update, because each build is ad-hoc "
+            "signed and has a new signature.",
+            parent=self.root,
+        )
+        if answer:
+            log("Update accepted; downloading")
+            self._updates.download(info)
+        else:
+            log("Update postponed")
+
+    def _install_update(self, info):
+        if not getattr(sys, "frozen", False):
+            subprocess.run(["open", info["temp"]], check=False)
+            messagebox.showinfo(
+                APP_NAME,
+                "The update was downloaded, but this copy is running from "
+                "source. Install it manually.",
+                parent=self.root,
+            )
+            return
+
+        bundle = os.path.abspath(
+            os.path.join(os.path.dirname(sys.executable), "..", "..")
+        )
+        if not os.access(os.path.dirname(bundle), os.W_OK):
+            subprocess.run(["open", "-R", info["app"]], check=False)
+            messagebox.showinfo(
+                APP_NAME,
+                "The update was downloaded but this app cannot write to its "
+                "folder.\n\nDrag the new app into Applications yourself.",
+                parent=self.root,
+            )
+            return
+
+        script_path = os.path.join(info["temp"], "install.sh")
+        script = (
+            "#!/bin/bash\n"
+            "sleep 2\n"
+            f"rm -rf {shlex.quote(bundle)}\n"
+            f"ditto {shlex.quote(info['app'])} {shlex.quote(bundle)}\n"
+            f"xattr -dr com.apple.quarantine {shlex.quote(bundle)} 2>/dev/null\n"
+            f"rm -rf {shlex.quote(info['temp'])}\n"
+            f"open {shlex.quote(bundle)}\n"
+        )
+        try:
+            with open(script_path, "w", encoding="utf-8") as fh:
+                fh.write(script)
+            os.chmod(script_path, 0o755)
+        except OSError as exc:
+            messagebox.showerror(
+                APP_NAME,
+                f"Could not prepare the update:\n{exc}",
+                parent=self.root,
+            )
+            return
+
+        log(f"Applying update {info['tag']} and restarting")
+        subprocess.Popen(
+            ["/bin/bash", script_path],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.exit_program()
 
     # -- Hotkeys ----------------------------------------------------------
 
@@ -1044,6 +1312,9 @@ class MacroGUI:
 
     def _apply_rebind(self, key_name, new_key):
         if self.rebinding_key is None or key_name != self.rebinding_key:
+            return
+        if new_key in MODIFIER_KEY_NAMES:
+            log(f"Ignoring modifier-only rebind: {new_key!r}")
             return
         self.hotkeys[key_name] = new_key
         label = {
@@ -1370,7 +1641,11 @@ def _sanitise_hotkeys(raw) -> dict:
         for action in hotkeys:
             value = raw.get(action)
             if isinstance(value, str) and value.strip():
-                hotkeys[action] = value.strip().lower()
+                value = value.strip().lower()
+                # A bare modifier cannot be a usable hotkey (and older builds
+                # could save one when the user pressed Cmd during a rebind).
+                if value not in MODIFIER_KEY_NAMES:
+                    hotkeys[action] = value
     return hotkeys
 
 

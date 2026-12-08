@@ -226,5 +226,23 @@ class PermissionFormattingTests(unittest.TestCase):
         self.assertEqual(missing, [])
 
 
+class VersionTests(unittest.TestCase):
+    def test_version_tuple(self):
+        self.assertEqual(klfm.version_tuple("v1.0.3"), (1, 0, 3))
+        self.assertEqual(klfm.version_tuple("1.10.0"), (1, 10, 0))
+        self.assertGreater(
+            klfm.version_tuple("v1.0.10"), klfm.version_tuple("1.0.9")
+        )
+        self.assertEqual(klfm.version_tuple("v1.0.4-beta"), (1, 0, 4))
+
+    def test_modifier_hotkeys_are_rejected(self):
+        out = klfm._sanitise_hotkeys(
+            {"start_stop": "cmd", "change_area": "B", "exit": "shift"}
+        )
+        self.assertEqual(out["start_stop"], "f1")  # default restored
+        self.assertEqual(out["change_area"], "b")
+        self.assertEqual(out["exit"], "f3")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -116,6 +116,18 @@ permissions again after each rebuild.
 
 Rebinding works in this port; hotkeys are saved to the settings file.
 
+## Updates
+
+The app checks GitHub Releases a few seconds after launch (and via the
+**Updates** button). When a newer build exists it downloads the matching
+arm64/x86_64 zip, **verifies the published SHA-256**, replaces the bundle in
+place and relaunches. If the app cannot write to its folder it falls back to
+revealing the downloaded app so you can drag it to Applications.
+
+Because the bundle is ad-hoc signed (not notarized), macOS may ask you to
+re-grant permissions after an update — the app warns about this before
+installing.
+
 ## Layout
 
 ```
