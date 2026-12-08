@@ -141,6 +141,23 @@ class LoopTests(unittest.TestCase):
         # line = 100 + 50 = 150; bar centre = 100 + 40 - 10 = 130 -> hold.
         self.assertEqual(events, ["press", "release", "press", "release"])
 
+    def test_static_line_bar_disappearing_triggers_recast(self):
+        """The white line can stay on screen after a catch; the bar vanishing
+        must still end the session and re-cast (otherwise it fishes once)."""
+        app = make_app()
+        with mock.patch.object(klfm, "CATCH_BAR_LOST_TIMEOUT", 0.0):
+            events = run_loop(
+                app,
+                [
+                    frame(line_x=50, bar=(20, 40)),  # hold
+                    frame(line_x=50, bar=None),      # bar gone -> caught
+                ],
+            )
+        # cast, hold, release + recast
+        self.assertEqual(
+            events, ["press", "release", "press", "release", "press", "release"]
+        )
+
     def test_stop_flag_releases_button(self):
         app = make_app()
         run_loop(app, [frame(line_x=50, bar=(20, 40))])
