@@ -160,6 +160,7 @@ def open_macos_privacy_pane(pane: str) -> None:
         return
     anchors = {
         "accessibility": "Privacy_Accessibility",
+        "input_monitoring": "Privacy_ListenEvent",
         "screen": "Privacy_ScreenCapture",
     }
     try:
@@ -173,6 +174,62 @@ def open_macos_privacy_pane(pane: str) -> None:
         )
     except OSError as exc:
         log(f"Could not open System Settings: {exc}")
+
+
+PERMISSION_ROWS = (
+    ("accessibility", "Accessibility", "hotkeys and mouse clicks"),
+    ("input_monitoring", "Input Monitoring", "seeing F1/F2/F3"),
+    ("screen_recording", "Screen Recording", "reading the fish bar"),
+)
+
+
+def macos_permissions() -> dict:
+    """Query the three TCC permissions the macro needs (macOS only).
+
+    Returns a mapping of permission key -> bool, omitting entries that could
+    not be queried on this OS.
+    """
+    result = {}
+    if not IS_MAC:
+        return result
+
+    import ctypes
+
+    try:
+        cg = ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/CoreGraphics.framework/Versions/Current/CoreGraphics"
+        )
+        cg.CGPreflightListenEventAccess.restype = ctypes.c_bool
+        cg.CGPreflightListenEventAccess.argtypes = []
+        cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+        cg.CGPreflightScreenCaptureAccess.argtypes = []
+        result["input_monitoring"] = bool(cg.CGPreflightListenEventAccess())
+        result["screen_recording"] = bool(cg.CGPreflightScreenCaptureAccess())
+    except Exception as exc:  # pragma: no cover - depends on macOS version
+        log(f"Could not query CoreGraphics permissions: {exc}")
+
+    try:
+        from HIServices import AXIsProcessTrusted
+
+        result["accessibility"] = bool(AXIsProcessTrusted())
+    except Exception as exc:  # pragma: no cover - pyobjc missing
+        log(f"Could not query Accessibility permission: {exc}")
+
+    return result
+
+
+def permission_lines(status: dict):
+    """Format the permission status as (lines, missing names)."""
+    lines = []
+    missing = []
+    for key, label, why in PERMISSION_ROWS:
+        if key not in status:
+            continue
+        ok = status[key]
+        lines.append(f"{'✔' if ok else '✘'}  {label} — {why}")
+        if not ok:
+            missing.append(label)
+    return lines, missing
 
 
 # --------------------------------------------------------------------------
@@ -229,6 +286,50 @@ def pynput_key_from_name(pkb, name: str):
     return getattr(pkb.Key, name, None)
 
 
+def tk_keysym_to_name(keysym: str):
+    """Map a Tk keysym ('F1', 'Return', 'b', ...) to our stored key name."""
+    if not keysym:
+        return None
+    aliases = {
+        "return": "enter",
+        "kp_enter": "enter",
+        "escape": "esc",
+        "space": "space",
+        "prior": "page_up",
+        "next": "page_down",
+        "control_l": "ctrl",
+        "control_r": "ctrl",
+        "shift_l": "shift",
+        "shift_r": "shift",
+        "alt_l": "alt",
+        "alt_r": "alt",
+        "option_l": "alt",
+        "option_r": "alt",
+        "command": "cmd",
+        "meta_l": "cmd",
+        "meta_r": "cmd",
+        "caps_lock": "caps_lock",
+        "delete": "delete",
+        "backspace": "backspace",
+        "tab": "tab",
+        "insert": "insert",
+        "home": "home",
+        "end": "end",
+        "up": "up",
+        "down": "down",
+        "left": "left",
+        "right": "right",
+    }
+    ks = keysym.lower()
+    if ks in aliases:
+        return aliases[ks]
+    if len(ks) == 1:
+        return ks
+    if ks.startswith("f") and ks[1:].isdigit():
+        return ks
+    return None
+
+
 class MouseDriver:
     """Left-button press/release on the current cursor position."""
 
@@ -274,6 +375,11 @@ class ScreenCapture:
     def grab_full(self) -> Image.Image:
         shot = self._sct.grab(self._sct.monitors[1])
         return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+    def monitor_size(self):
+        """Size of the primary display in mss units (points on macOS)."""
+        monitor = self._sct.monitors[1]
+        return int(monitor["width"]), int(monitor["height"])
 
     def close(self) -> None:
         try:
@@ -351,6 +457,11 @@ class HotkeyService:
         with self._lock:
             self._capture_action = None
 
+    @property
+    def is_trusted(self):
+        """Whether the listener was granted Accessibility (None if unknown)."""
+        return getattr(self._listener, "IS_TRUSTED", None)
+
     def _on_press(self, key) -> None:
         if self._pkb is None:
             return
@@ -378,10 +489,16 @@ class HotkeyService:
 class SingleBoxSelector:
     """Fullscreen overlay for selecting a single box area."""
 
-    def __init__(self, parent, screenshot, initial_area, box_name, callback):
+    def __init__(
+        self, parent, screenshot, initial_area, box_name, callback, scale=(1.0, 1.0)
+    ):
         self.callback = callback
         self.screenshot = screenshot
         self.box_name = box_name
+        # Tk may report screen units as points or backing pixels; mss captures
+        # in points. Convert between the two so the saved box lands exactly
+        # where it was drawn.
+        self.scale_x, self.scale_y = scale
         self.window = tk.Toplevel(parent)
         self.window.attributes("-fullscreen", True)
         self.window.attributes("-topmost", True)
@@ -403,37 +520,44 @@ class SingleBoxSelector:
         )
         self.canvas.pack()
         self.photo = ImageTk.PhotoImage(screenshot)
-        self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
+        self.image_id = self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
 
-        self.x1 = int(initial_area["x"])
-        self.y1 = int(initial_area["y"])
-        self.x2 = self.x1 + int(initial_area["width"])
-        self.y2 = self.y1 + int(initial_area["height"])
+        # The selection is stored in *screen* coordinates. On macOS a Tk
+        # fullscreen Toplevel can sit a few pixels lower than y=0 (menu bar /
+        # title bar), so drawing and saving convert through this offset.
+        self.offset_x = 0
+        self.offset_y = 0
+        self._sync_offset()
+
+        self.x1 = initial_area["x"] / self.scale_x
+        self.y1 = initial_area["y"] / self.scale_y
+        self.x2 = self.x1 + initial_area["width"] / self.scale_x
+        self.y2 = self.y1 + initial_area["height"] / self.scale_y
         self.dragging = False
         self.drag_corner = None
         self.drag_start_x = 0
         self.drag_start_y = 0
         self.resize_threshold = 10
         self.rect = self.canvas.create_rectangle(
-            self.x1,
-            self.y1,
-            self.x2,
-            self.y2,
+            self.x1 - self.offset_x,
+            self.y1 - self.offset_y,
+            self.x2 - self.offset_x,
+            self.y2 - self.offset_y,
             outline="#2196F3",
             width=3,
             fill="#2196F3",
             stipple="gray50",
         )
-        label_x = self.x1 + (self.x2 - self.x1) // 2
         self.label = self.canvas.create_text(
-            label_x,
-            self.y1 - 20,
+            (self.x1 + self.x2) // 2 - self.offset_x,
+            self.y1 - 20 - self.offset_y,
             text=box_name,
             font=("Helvetica", 14, "bold"),
             fill="#2196F3",
         )
         self.handles = []
-        self.create_handles()
+        self.update_box()
+        self.window.bind("<Configure>", lambda e: self._sync_offset())
 
         instructions = (
             "Drag corners to resize | Drag box to move | "
@@ -456,6 +580,16 @@ class SingleBoxSelector:
         self.window.bind("<KP_Enter>", lambda e: self.save_and_close())
         self.window.lift()
         self.window.focus_force()
+
+    def _sync_offset(self):
+        """Keep the overlay drawing aligned with real screen coordinates."""
+        self.window.update_idletasks()
+        self.offset_x = self.window.winfo_rootx()
+        self.offset_y = self.window.winfo_rooty()
+        if hasattr(self, "image_id"):
+            self.canvas.coords(self.image_id, -self.offset_x, -self.offset_y)
+        if hasattr(self, "rect"):
+            self.update_box()
 
     def _set_cursor(self, name: str) -> None:
         if IS_MAC and name in ("cross", "crosshair"):
@@ -480,28 +614,30 @@ class SingleBoxSelector:
             (self.x2, self.y2),
         ]
         for x, y in corners:
+            cx = x - self.offset_x
+            cy = y - self.offset_y
             handle = self.canvas.create_rectangle(
-                x - handle_size,
-                y - handle_size,
-                x + handle_size,
-                y + handle_size,
+                cx - handle_size,
+                cy - handle_size,
+                cx + handle_size,
+                cy + handle_size,
                 fill="",
                 outline="#2196F3",
                 width=2,
             )
             self.handles.append(handle)
             corner_marker = self.canvas.create_rectangle(
-                x - 3, y - 3, x + 3, y + 3, fill="red", outline="white", width=1
+                cx - 3, cy - 3, cx + 3, cy + 3, fill="red", outline="white", width=1
             )
             self.handles.append(corner_marker)
             self.handles.append(
                 self.canvas.create_line(
-                    x - handle_size, y, x + handle_size, y, fill="yellow", width=1
+                    cx - handle_size, cy, cx + handle_size, cy, fill="yellow", width=1
                 )
             )
             self.handles.append(
                 self.canvas.create_line(
-                    x, y - handle_size, x, y + handle_size, fill="yellow", width=1
+                    cx, cy - handle_size, cx, cy + handle_size, fill="yellow", width=1
                 )
             )
 
@@ -525,14 +661,16 @@ class SingleBoxSelector:
 
     def on_mouse_down(self, event):
         """Handle mouse button press."""
-        self.drag_start_x = event.x
-        self.drag_start_y = event.y
-        corner = self.get_corner_at_position(event.x, event.y)
+        sx = event.x + self.offset_x
+        sy = event.y + self.offset_y
+        self.drag_start_x = sx
+        self.drag_start_y = sy
+        corner = self.get_corner_at_position(sx, sy)
         if corner:
             self.dragging = True
             self.drag_corner = corner
             return
-        if self.is_inside_box(event.x, event.y):
+        if self.is_inside_box(sx, sy):
             self.dragging = True
             self.drag_corner = "move"
 
@@ -540,32 +678,34 @@ class SingleBoxSelector:
         """Handle mouse drag."""
         if not self.dragging:
             return
-        dx = event.x - self.drag_start_x
-        dy = event.y - self.drag_start_y
+        sx = event.x + self.offset_x
+        sy = event.y + self.offset_y
+        dx = sx - self.drag_start_x
+        dy = sy - self.drag_start_y
         if self.drag_corner == "move":
             self.x1 += dx
             self.y1 += dy
             self.x2 += dx
             self.y2 += dy
         elif self.drag_corner == "nw":
-            self.x1 = event.x
-            self.y1 = event.y
+            self.x1 = sx
+            self.y1 = sy
         elif self.drag_corner == "ne":
-            self.x2 = event.x
-            self.y1 = event.y
+            self.x2 = sx
+            self.y1 = sy
         elif self.drag_corner == "sw":
-            self.x1 = event.x
-            self.y2 = event.y
+            self.x1 = sx
+            self.y2 = sy
         elif self.drag_corner == "se":
-            self.x2 = event.x
-            self.y2 = event.y
+            self.x2 = sx
+            self.y2 = sy
         if self.x1 > self.x2:
             self.x1, self.x2 = self.x2, self.x1
         if self.y1 > self.y2:
             self.y1, self.y2 = self.y2, self.y1
         self.update_box()
-        self.drag_start_x = event.x
-        self.drag_start_y = event.y
+        self.drag_start_x = sx
+        self.drag_start_y = sy
 
     def on_mouse_up(self, event):
         """Handle mouse button release."""
@@ -574,7 +714,9 @@ class SingleBoxSelector:
 
     def on_mouse_move(self, event):
         """Handle mouse movement."""
-        corner = self.get_corner_at_position(event.x, event.y)
+        sx = event.x + self.offset_x
+        sy = event.y + self.offset_y
+        corner = self.get_corner_at_position(sx, sy)
         if corner:
             cursors = {
                 "se": "bottom_right_corner",
@@ -584,26 +726,32 @@ class SingleBoxSelector:
             }
             self._set_cursor(cursors.get(corner, "cross"))
             return
-        if self.is_inside_box(event.x, event.y):
+        if self.is_inside_box(sx, sy):
             self._set_cursor("fleur")
             return
         self._set_cursor("cross")
 
     def update_box(self):
-        """Update box and label positions."""
-        self.canvas.coords(self.rect, self.x1, self.y1, self.x2, self.y2)
+        """Update box and label positions (screen coords -> canvas coords)."""
+        ox, oy = self.offset_x, self.offset_y
         self.canvas.coords(
-            self.label, self.x1 + (self.x2 - self.x1) // 2, self.y1 - 20
+            self.rect, self.x1 - ox, self.y1 - oy, self.x2 - ox, self.y2 - oy
+        )
+        self.canvas.coords(
+            self.label,
+            (self.x1 + self.x2) // 2 - ox,
+            self.y1 - 20 - oy,
         )
         self.create_handles()
 
     def save_and_close(self):
         """Save coordinates and close."""
+        self._sync_offset()
         coords = {
-            "x": int(self.x1),
-            "y": int(self.y1),
-            "width": int(self.x2 - self.x1),
-            "height": int(self.y2 - self.y1),
+            "x": int(round(self.x1 * self.scale_x)),
+            "y": int(round(self.y1 * self.scale_y)),
+            "width": int(round((self.x2 - self.x1) * self.scale_x)),
+            "height": int(round((self.y2 - self.y1) * self.scale_y)),
         }
         if self.callback:
             self.callback(coords)
@@ -623,7 +771,7 @@ class MacroGUI:
     def __init__(self, root):
         self.root = root
         self.root.title(APP_NAME)
-        self.root.geometry("400x235")
+        self.root.geometry("400x300")
         self.root.resizable(False, False)
         self.root.attributes("-topmost", True)
 
@@ -662,7 +810,9 @@ class MacroGUI:
                 parent=self.root,
             )
         self.root.protocol("WM_DELETE_WINDOW", self.exit_program)
+        self.root.bind("<KeyPress>", self._on_tk_keypress)
         self.root.after(40, self._poll_events)
+        self.root.after(800, self._check_permissions)
 
     # -- UI ---------------------------------------------------------------
 
@@ -741,14 +891,32 @@ class MacroGUI:
             main_frame, text="Setup…", width=8, command=self.show_help
         ).grid(row=4, column=2, pady=(18, 0), sticky=tk.E)
 
+        # Direct controls: these also work when global hotkeys are blocked by
+        # macOS permissions (the hotkeys stay available as shortcuts).
+        controls = ttk.Frame(main_frame)
+        controls.grid(row=5, column=0, columnspan=3, pady=(14, 0))
+        ttk.Button(
+            controls, text="Start / Stop", width=12, command=self.toggle_start_stop
+        ).grid(row=0, column=0, padx=4)
+        ttk.Button(
+            controls, text="Change Area", width=12, command=self.toggle_change_area
+        ).grid(row=0, column=1, padx=4)
+        ttk.Button(controls, text="Exit", width=8, command=self.exit_program).grid(
+            row=0, column=2, padx=4
+        )
+
     def show_help(self):
+        status = macos_permissions()
+        lines, missing = permission_lines(status)
+        status_text = "\n".join(lines) if lines else "Permission status unavailable."
+
         text = (
-            "Before the macro can fish, macOS must allow three things:\n\n"
-            "1. Accessibility — global hotkeys and mouse clicks\n"
-            "2. Screen Recording — reading the fish bar pixels\n"
-            "3. Input Monitoring — seeing F1/F2/F3 presses\n\n"
-            "Open System Settings › Privacy & Security and enable this app "
-            "for all three. Then quit and reopen the macro.\n\n"
+            "macOS permissions for this app:\n\n"
+            f"{status_text}\n\n"
+            "Enable missing items in System Settings › Privacy & Security.\n"
+            "If the app is already listed, remove it with − and add it again "
+            "with + — the signature changes with each build, so macOS may be "
+            "holding a stale grant. Then quit and reopen the macro.\n\n"
             "Usage: stand in front of water, press CHANGE AREA (F2), drag the "
             "box over the fishing bar so the top edge just touches the white "
             "line, press ENTER, then press START/STOP (F1).\n\n"
@@ -756,11 +924,74 @@ class MacroGUI:
         )
         answer = messagebox.askokcancel(
             "Setup & Permissions",
-            text + "\n\nOpen the Accessibility pane now?",
+            text + "\n\nOpen the relevant System Settings panes now?",
             parent=self.root,
         )
         if answer:
-            open_macos_privacy_pane("accessibility")
+            for pane in ("accessibility", "input_monitoring", "screen"):
+                open_macos_privacy_pane(pane)
+
+    def _check_permissions(self):
+        """Warn once at startup when macOS is blocking the macro."""
+        if not IS_MAC:
+            return
+        status = macos_permissions()
+        lines, missing = permission_lines(status)
+        log("macOS permissions: " + (", ".join(lines) if lines else "unknown"))
+        log(f"Global hotkey listener trusted: {self._hotkeys.is_trusted}")
+        if not missing:
+            return
+        answer = messagebox.askokcancel(
+            APP_NAME,
+            "macOS is blocking parts of the macro:\n\n"
+            + "\n".join(lines)
+            + "\n\nAllow “King Legacy Fish Macro” in System Settings › "
+            "Privacy & Security for the items marked ✘, then quit and reopen "
+            "the app.\n\n"
+            "Tip: if the app is already listed there, remove it with − and "
+            "add it again with + (each build has a new signature).\n\n"
+            "Open System Settings now?",
+            parent=self.root,
+        )
+        if answer:
+            for pane in ("accessibility", "input_monitoring", "screen"):
+                open_macos_privacy_pane(pane)
+        self.root.after(5000, self._recheck_permissions)
+
+    def _recheck_permissions(self):
+        """Pick up permissions granted while the app is running."""
+        _lines, missing = permission_lines(macos_permissions())
+        if missing:
+            self.root.after(5000, self._recheck_permissions)
+            return
+        log("All macOS permissions granted; restarting the hotkey listener")
+        try:
+            self._hotkeys.stop()
+            self._hotkeys.start()
+            self._hotkeys.set_bindings(self.hotkeys)
+        except Exception as exc:  # pragma: no cover
+            log(f"Could not restart hotkey listener: {exc}")
+        messagebox.showinfo(
+            APP_NAME,
+            "Permissions granted — hotkeys are now active.\n\n"
+            "If Screen Recording was just enabled, reopen the app before "
+            "starting the macro.",
+            parent=self.root,
+        )
+
+    def _on_tk_keypress(self, event):
+        """Capture a rebind key while the macro window itself has focus.
+
+        This works even when the global (pynput) listener lacks permission,
+        so rebinding never leaves the UI stuck.
+        """
+        if self.rebinding_key is None:
+            return None
+        name = tk_keysym_to_name(event.keysym)
+        if not name:
+            return None
+        self._apply_rebind(self.rebinding_key, name)
+        return "break"
 
     def _poll_events(self):
         try:
@@ -782,6 +1013,7 @@ class MacroGUI:
         self.root.after(40, self._poll_events)
 
     def _handle_hotkey(self, action):
+        log(f"Hotkey: {action}")
         if action == "start_stop":
             self.toggle_start_stop()
         elif action == "change_area":
@@ -805,8 +1037,14 @@ class MacroGUI:
         for button in (self.start_stop_btn, self.change_area_btn, self.exit_btn):
             button.config(state=tk.DISABLED)
         self._hotkeys.begin_capture(key_name)
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
 
     def _apply_rebind(self, key_name, new_key):
+        if self.rebinding_key is None or key_name != self.rebinding_key:
+            return
         self.hotkeys[key_name] = new_key
         label = {
             "start_stop": self.start_stop_label,
@@ -817,6 +1055,7 @@ class MacroGUI:
         for button in (self.start_stop_btn, self.change_area_btn, self.exit_btn):
             button.config(state=tk.NORMAL)
         self.rebinding_key = None
+        self._hotkeys.cancel_capture()
         self._hotkeys.set_bindings(self.hotkeys)
         self.save_settings()
 
@@ -868,6 +1107,7 @@ class MacroGUI:
         try:
             capture = ScreenCapture()
             try:
+                monitor_w, monitor_h = capture.monitor_size()
                 screenshot = capture.grab_full()
             finally:
                 capture.close()
@@ -882,8 +1122,24 @@ class MacroGUI:
                 parent=self.root,
             )
             return
+
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        scale = (
+            monitor_w / screen_w if screen_w else 1.0,
+            monitor_h / screen_h if screen_h else 1.0,
+        )
+        log(
+            f"Area selector: tk screen {screen_w}x{screen_h}, "
+            f"capture {monitor_w}x{monitor_h}, scale {scale[0]:.3f}x{scale[1]:.3f}"
+        )
         self.area_selector = SingleBoxSelector(
-            self.root, screenshot, self.fish_box, "Fish Box", self.on_area_selected
+            self.root,
+            screenshot,
+            self.fish_box,
+            "Fish Box",
+            self.on_area_selected,
+            scale=scale,
         )
 
     def close_area_selector(self):

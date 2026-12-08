@@ -189,5 +189,42 @@ class MacosTisPatchTests(unittest.TestCase):
         self.assertEqual(calls["n"], 1)
 
 
+class TkKeyMappingTests(unittest.TestCase):
+    def test_function_keys(self):
+        self.assertEqual(klfm.tk_keysym_to_name("F1"), "f1")
+        self.assertEqual(klfm.tk_keysym_to_name("F12"), "f12")
+
+    def test_letters(self):
+        self.assertEqual(klfm.tk_keysym_to_name("b"), "b")
+        self.assertEqual(klfm.tk_keysym_to_name("B"), "b")
+
+    def test_aliases(self):
+        self.assertEqual(klfm.tk_keysym_to_name("Return"), "enter")
+        self.assertEqual(klfm.tk_keysym_to_name("Escape"), "esc")
+        self.assertEqual(klfm.tk_keysym_to_name("Control_L"), "ctrl")
+        self.assertEqual(klfm.tk_keysym_to_name("Prior"), "page_up")
+
+    def test_unknown(self):
+        self.assertIsNone(klfm.tk_keysym_to_name("SomeMultiCharKeysym"))
+
+
+class PermissionFormattingTests(unittest.TestCase):
+    def test_lists_missing(self):
+        status = {
+            "accessibility": True,
+            "input_monitoring": False,
+            "screen_recording": False,
+        }
+        lines, missing = klfm.permission_lines(status)
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(missing, ["Input Monitoring", "Screen Recording"])
+        self.assertTrue(any("✔" in line for line in lines))
+
+    def test_empty_status(self):
+        lines, missing = klfm.permission_lines({})
+        self.assertEqual(lines, [])
+        self.assertEqual(missing, [])
+
+
 if __name__ == "__main__":
     unittest.main()
