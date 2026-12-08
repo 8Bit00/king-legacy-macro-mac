@@ -11,6 +11,10 @@ from __future__ import annotations
 
 import numpy as np
 
+# The in-game line and bar are white; allow a little slack because macOS may
+# resample or colour-manage the captured frame.
+WHITE_THRESHOLD = 250
+
 
 def is_white_with_tolerance(r, g, b, tolerance: int = 3) -> bool:
     """Check if a pixel is white within a tolerance."""
@@ -22,12 +26,16 @@ def is_white_with_tolerance(r, g, b, tolerance: int = 3) -> bool:
 
 
 def find_line_x(img: np.ndarray):
-    """Column of the first pure-white pixel, scanning rows then columns.
+    """Column of the first white pixel, scanning rows then columns.
 
-    The original Windows macro required an exact (255, 255, 255) pixel for the
-    fishing line, so the comparison is exact here too.
+    The original Windows macro required an exact (255, 255, 255) pixel; the
+    threshold keeps that behaviour while tolerating capture resampling.
     """
-    mask = (img[:, :, 0] == 255) & (img[:, :, 1] == 255) & (img[:, :, 2] == 255)
+    mask = (
+        (img[:, :, 0] >= WHITE_THRESHOLD)
+        & (img[:, :, 1] >= WHITE_THRESHOLD)
+        & (img[:, :, 2] >= WHITE_THRESHOLD)
+    )
     _, xs = np.nonzero(mask)
     if xs.size == 0:
         return None

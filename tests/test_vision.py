@@ -35,9 +35,14 @@ class LineDetectionTests(unittest.TestCase):
         img[1, 8] = (255, 255, 255, 255)  # upper row, further right
         self.assertEqual(find_line_x(img), 8)
 
-    def test_near_white_is_not_a_line(self):
+    def test_near_white_counts_as_line(self):
         img = blank()
-        img[0, 0] = (254, 255, 255, 255)
+        img[0, 2] = (254, 253, 252, 255)
+        self.assertEqual(find_line_x(img), 2)
+
+    def test_dark_gray_is_not_a_line(self):
+        img = blank()
+        img[0, 0] = (240, 255, 255, 255)
         self.assertIsNone(find_line_x(img))
 
 

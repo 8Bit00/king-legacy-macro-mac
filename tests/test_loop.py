@@ -27,6 +27,10 @@ class FakeInput:
         self.events = []
         self._down = False
 
+    @property
+    def is_down(self):
+        return self._down
+
     def press(self):
         if not self._down:
             self._down = True
@@ -123,6 +127,18 @@ class LoopTests(unittest.TestCase):
         # Cast (press/release). The line is found, so the button is held.
         # When the line vanishes, the loop recasts: the already-held button is
         # released instead of being pressed a second time.
+        self.assertEqual(events, ["press", "release", "press", "release"])
+
+    def test_line_and_bar_use_the_same_coordinate_space(self):
+        """Regression: line_x must be absolute (box x + offset), like bar_x.
+
+        v1.0.4 compared a relative line_x with an absolute bar_x, so bar_x was
+        always larger and the macro never pressed the button.
+        """
+        app = make_app()
+        app.fish_box = {"x": 100, "y": 0, "width": 200, "height": 39}
+        events = run_loop(app, [frame(line_x=50, bar=(20, 40))])
+        # line = 100 + 50 = 150; bar centre = 100 + 40 - 10 = 130 -> hold.
         self.assertEqual(events, ["press", "release", "press", "release"])
 
     def test_stop_flag_releases_button(self):

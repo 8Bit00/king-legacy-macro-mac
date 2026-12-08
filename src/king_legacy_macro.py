@@ -52,7 +52,7 @@ APP_NAME = "King Legacy Fish Macro"
 APP_DIR_NAME = "KingLegacyFishMacro"
 SETTINGS_FILENAME = "KingLegacySettings.txt"
 
-APP_VERSION_FALLBACK = "1.0.4"
+APP_VERSION_FALLBACK = "1.0.5"
 GITHUB_REPO = "8Bit00/king-legacy-macro-mac"
 UPDATE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -522,6 +522,17 @@ class ScreenCapture:
 
     def __init__(self):
         import mss
+
+        if IS_MAC:
+            # Capture at native Retina resolution instead of mss's default
+            # "nominal" (downsampled) mode, so thin white line pixels are not
+            # averaged into grey.
+            try:
+                import mss.darwin
+
+                mss.darwin.IMAGE_OPTIONS = 0
+            except Exception as exc:  # pragma: no cover
+                log(f"Could not switch mss to native resolution: {exc}")
 
         self._sct = mss.mss()
 
@@ -1441,6 +1452,38 @@ class MacroGUI:
         """Check if pixel is white within tolerance."""
         return is_white_with_tolerance(r, g, b, tolerance)
 
+    def _ensure_cursor_in_box(self):
+        """Put the cursor over the fishing area before casting.
+
+        The macro presses at the current pointer position, so starting it with
+        the Start button (cursor on the app) would click the app instead of the
+        game. Moving the pointer into the fish box puts it over the water.
+        """
+        try:
+            from pynput.mouse import Controller
+
+            mouse = Controller()
+            x, y = mouse.position
+        except Exception as exc:  # pragma: no cover - depends on TCC
+            log(f"Could not read cursor position: {exc}")
+            return
+        box = self.fish_box
+        inside = (
+            box["x"] <= x <= box["x"] + box["width"]
+            and box["y"] <= y <= box["y"] + box["height"]
+        )
+        if inside:
+            return
+        target = (
+            int(box["x"] + box["width"] // 2),
+            int(box["y"] + box["height"] // 2),
+        )
+        try:
+            mouse.position = target
+            log(f"Cursor moved into the fish box at {target}")
+        except Exception as exc:  # pragma: no cover
+            log(f"Could not move cursor: {exc}")
+
     def _cast_rod(self):
         """Cast the fishing rod by holding left click briefly."""
         log("Casting rod...")
@@ -1460,6 +1503,7 @@ class MacroGUI:
 
         capture = None
         try:
+            self._ensure_cursor_in_box()
             self._cast_rod()
             fishing_state = "waiting_for_line"
             last_line_found_time = time.time()
@@ -1467,7 +1511,16 @@ class MacroGUI:
 
             while self.is_running and self._run_token is token:
                 img = capture.grab(self.fish_box)
-                line_x = find_line_x(img)
+                # Coordinates must be in the same space as bar_x below, which
+                # is absolute (fish box x + pixel offset). The original macro
+                # did the same; comparing a relative line_x against an absolute
+                # bar_x made the macro hold the button forever (never fish).
+                line_rel = find_line_x(img)
+                line_x = (
+                    None
+                    if line_rel is None
+                    else int(self.fish_box["x"] + line_rel)
+                )
                 found_line = line_x is not None
 
                 if not found_line:
@@ -1522,8 +1575,12 @@ class MacroGUI:
 
                 if found_bar and calibrated and bar_x is not None:
                     if bar_x < line_x:
+                        if not self._input.is_down:
+                            log(f"Hold: bar {bar_x} < line {line_x}")
                         self._input.press()
                     elif bar_x >= line_x:
+                        if self._input.is_down:
+                            log(f"Release: bar {bar_x} >= line {line_x}")
                         self._input.release()
                 else:
                     self._input.release()
