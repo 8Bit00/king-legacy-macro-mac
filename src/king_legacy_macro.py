@@ -52,14 +52,16 @@ APP_NAME = "King Legacy Fish Macro"
 APP_DIR_NAME = "KingLegacyFishMacro"
 SETTINGS_FILENAME = "KingLegacySettings.txt"
 
-APP_VERSION_FALLBACK = "1.0.6"
+APP_VERSION_FALLBACK = "1.0.7"
 GITHUB_REPO = "8Bit00/king-legacy-macro-mac"
 UPDATE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
 MODIFIER_KEY_NAMES = {"shift", "ctrl", "alt", "cmd", "caps_lock"}
 
 # Fishing-loop timings (seconds).
-CATCH_BAR_LOST_TIMEOUT = 1.5  # bar seen, then gone -> fish caught
+CATCH_BAR_LOST_TIMEOUT = 0.5  # bar seen, then gone -> fish caught
+POST_CATCH_DELAY = 0.2  # pause between releasing and the next cast
+POST_LINE_LOSS_DELAY = 0.2  # same, when the line vanishes
 BITE_TIMEOUT = 15.0  # line found but no bar appears -> recast
 
 IS_MAC = sys.platform == "darwin"
@@ -1545,9 +1547,8 @@ class MacroGUI:
                             calibrated = False
                             offset = None
                     elif fishing_state == "tracking":
-                        log("Line disappeared - fish caught! Waiting 500ms...")
-                        time.sleep(1.5)
-                        log("Recasting...")
+                        log("Line disappeared - fish caught; recasting...")
+                        time.sleep(POST_LINE_LOSS_DELAY)
                         self._cast_rod()
                         fishing_state = "waiting_for_line"
                         last_line_found_time = time.time()
@@ -1583,7 +1584,7 @@ class MacroGUI:
                     ):
                         log("Catch bar gone - fish caught; recasting...")
                         self._input.release()
-                        time.sleep(1.0)
+                        time.sleep(POST_CATCH_DELAY)
                         self._cast_rod()
                         fishing_state = "waiting_for_line"
                         last_line_found_time = time.time()
