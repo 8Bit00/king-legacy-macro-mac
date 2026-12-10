@@ -55,6 +55,16 @@ class BarDetectionTests(unittest.TestCase):
         img[-1, 10:21] = (255, 255, 255, 255)
         self.assertEqual(find_bar_bounds(img), (10, 19))
 
+    def test_bar_a_few_rows_up_is_found(self):
+        img = blank(height=8, width=20)
+        img[-3, 4:12] = (255, 255, 255, 255)
+        self.assertEqual(find_bar_bounds(img), (4, 11))
+
+    def test_rows_above_the_strip_are_ignored(self):
+        img = blank(height=10, width=20)
+        img[-7, 4:12] = (255, 255, 255, 255)
+        self.assertEqual(find_bar_bounds(img), (None, None))
+
     def test_tolerance_accepts_near_white(self):
         img = blank(height=4, width=20)
         img[-1, 3] = (253, 255, 252, 255)
@@ -66,10 +76,10 @@ class BarDetectionTests(unittest.TestCase):
         img[-1, 3] = (250, 255, 255, 255)
         self.assertEqual(find_bar_bounds(img), (None, None))
 
-    def test_only_bottom_row_is_considered(self):
+    def test_single_pixel_in_strip_still_counts(self):
         img = blank(height=4, width=20)
         img[2, 15] = (255, 255, 255, 255)
-        self.assertEqual(find_bar_bounds(img), (None, None))
+        self.assertEqual(find_bar_bounds(img), (15, 15))
 
 
 class WhiteTests(unittest.TestCase):

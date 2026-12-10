@@ -115,35 +115,7 @@ class LoopTests(unittest.TestCase):
         events = run_loop(app, [frame(line_x=50, bar=None)])
         self.assertEqual(events, ["press", "release"])
 
-    def test_line_disappearing_triggers_recast(self):
-        app = make_app()
-        events = run_loop(
-            app,
-            [
-                frame(line_x=50, bar=(20, 40)),
-                frame(line_x=None, bar=None),
-            ],
-        )
-        # Cast (press/release). The line is found, so the button is held.
-        # When the line vanishes, the loop recasts: the already-held button is
-        # released instead of being pressed a second time.
-        self.assertEqual(events, ["press", "release", "press", "release"])
-
-    def test_line_and_bar_use_the_same_coordinate_space(self):
-        """Regression: line_x must be absolute (box x + offset), like bar_x.
-
-        v1.0.4 compared a relative line_x with an absolute bar_x, so bar_x was
-        always larger and the macro never pressed the button.
-        """
-        app = make_app()
-        app.fish_box = {"x": 100, "y": 0, "width": 200, "height": 39}
-        events = run_loop(app, [frame(line_x=50, bar=(20, 40))])
-        # line = 100 + 50 = 150; bar centre = 100 + 40 - 10 = 130 -> hold.
-        self.assertEqual(events, ["press", "release", "press", "release"])
-
-    def test_static_line_bar_disappearing_triggers_recast(self):
-        """The white line can stay on screen after a catch; the bar vanishing
-        must still end the session and re-cast (otherwise it fishes once)."""
+    def test_bar_disappearing_triggers_recast(self):
         app = make_app()
         with mock.patch.object(klfm, "CATCH_BAR_LOST_TIMEOUT", 0.0):
             events = run_loop(
@@ -157,6 +129,33 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(
             events, ["press", "release", "press", "release", "press", "release"]
         )
+
+    def test_line_and_bar_use_the_same_coordinate_space(self):
+        """Regression: line_x must be absolute (box x + offset), like bar_x.
+
+        v1.0.4 compared a relative line_x with an absolute bar_x, so bar_x was
+        always larger and the macro never pressed the button.
+        """
+        app = make_app()
+        app.fish_box = {"x": 100, "y": 0, "width": 200, "height": 39}
+        events = run_loop(app, [frame(line_x=50, bar=(20, 40))])
+        # line = 100 + 50 = 150; bar centre = 100 + 40 - 10 = 130 -> hold.
+        self.assertEqual(events, ["press", "release", "press", "release"])
+
+    def test_no_bar_since_cast_recasts(self):
+        """No bar after a cast means the cast did not take: re-cast promptly
+        instead of waiting 20s for the line timeout."""
+        app = make_app()
+        with mock.patch.object(klfm, "RECAST_IF_NO_BAR", 0.0):
+            events = run_loop(app, [frame(line_x=50, bar=None)])
+        # The harness replays the last frame once, so a second recast may occur.
+        self.assertGreaterEqual(len(events), 4)
+        self.assertEqual(events[:4], ["press", "release", "press", "release"])
+
+    def test_bar_without_line_does_not_hold(self):
+        app = make_app()
+        events = run_loop(app, [frame(line_x=None, bar=(20, 40))])
+        self.assertEqual(events, ["press", "release"])
 
     def test_stop_flag_releases_button(self):
         app = make_app()

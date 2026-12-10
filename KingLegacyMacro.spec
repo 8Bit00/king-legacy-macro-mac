@@ -67,8 +67,8 @@ app = BUNDLE(
     bundle_identifier=BUNDLE_ID,
     info_plist={
         "CFBundleDisplayName": APP_NAME,
-        "CFBundleShortVersionString": "1.0.7",
-        "CFBundleVersion": "8",
+        "CFBundleShortVersionString": "1.0.8",
+        "CFBundleVersion": "9",
         "LSMinimumSystemVersion": "11.0",
         "LSApplicationCategoryType": "public.app-category.utilities",
         "NSHighResolutionCapable": True,

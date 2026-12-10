@@ -42,18 +42,28 @@ def find_line_x(img: np.ndarray):
     return int(xs[0])
 
 
-def find_bar_bounds(img: np.ndarray, tolerance: int = 3):
-    """Left/right columns of the white-ish bar on the bottom row.
+def find_bar_bounds(img: np.ndarray, tolerance: int = 3, rows_from_bottom: int = 5):
+    """Left/right columns of the white-ish bar near the bottom of the capture.
+
+    A few rows are inspected because the user's box may not cut the bar on its
+    exact last row. The widest run found in that strip wins.
 
     Returns ``(None, None)`` when no bar pixel is present.
     """
-    row = img[-1]
-    near_white = (
-        (np.abs(row[:, 0].astype(np.int16) - 255) <= tolerance)
-        & (np.abs(row[:, 1].astype(np.int16) - 255) <= tolerance)
-        & (np.abs(row[:, 2].astype(np.int16) - 255) <= tolerance)
-    )
-    cols = np.nonzero(near_white)[0]
-    if cols.size == 0:
+    best = None
+    height = img.shape[0]
+    for y in range(max(0, height - rows_from_bottom), height):
+        row = img[y]
+        near_white = (
+            (np.abs(row[:, 0].astype(np.int16) - 255) <= tolerance)
+            & (np.abs(row[:, 1].astype(np.int16) - 255) <= tolerance)
+            & (np.abs(row[:, 2].astype(np.int16) - 255) <= tolerance)
+        )
+        cols = np.nonzero(near_white)[0]
+        if cols.size:
+            span = int(cols[-1] - cols[0])
+            if best is None or span > best[0]:
+                best = (span, int(cols[0]), int(cols[-1]))
+    if best is None:
         return None, None
-    return int(cols[0]), int(cols[-1])
+    return best[1], best[2]
