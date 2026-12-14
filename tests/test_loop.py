@@ -142,11 +142,10 @@ class LoopTests(unittest.TestCase):
         # line = 100 + 50 = 150; bar centre = 100 + 40 - 10 = 130 -> hold.
         self.assertEqual(events, ["press", "release", "press", "release"])
 
-    def test_no_bar_since_cast_recasts(self):
-        """No bar after a cast means the cast did not take: re-cast promptly
-        instead of waiting 20s for the line timeout."""
+    def test_dead_cast_recasts_after_timeout(self):
+        """No bar because the cast died: retry after the long fail-safe."""
         app = make_app()
-        with mock.patch.object(klfm, "RECAST_IF_NO_BAR", 0.0):
+        with mock.patch.object(klfm, "CAST_FAIL_TIMEOUT", 0.0):
             events = run_loop(app, [frame(line_x=50, bar=None)])
         # The harness replays the last frame once, so a second recast may occur.
         self.assertGreaterEqual(len(events), 4)

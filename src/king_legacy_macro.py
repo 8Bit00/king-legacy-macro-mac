@@ -52,16 +52,16 @@ APP_NAME = "King Legacy Fish Macro"
 APP_DIR_NAME = "KingLegacyFishMacro"
 SETTINGS_FILENAME = "KingLegacySettings.txt"
 
-APP_VERSION_FALLBACK = "1.0.8"
+APP_VERSION_FALLBACK = "1.0.9"
 GITHUB_REPO = "8Bit00/king-legacy-macro-mac"
 UPDATE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
 MODIFIER_KEY_NAMES = {"shift", "ctrl", "alt", "cmd", "caps_lock"}
 
 # Fishing-loop timings (seconds).
-CATCH_BAR_LOST_TIMEOUT = 0.4  # bar seen, then gone -> fish caught
-POST_CATCH_DELAY = 0.8  # let the catch animation finish before re-casting
-RECAST_IF_NO_BAR = 4.0  # no catch bar since the cast -> cast again
+CATCH_BAR_LOST_TIMEOUT = 0.25  # bar seen, then gone -> fish caught
+POST_CATCH_DELAY = 0.5  # let the catch animation finish before re-casting
+CAST_FAIL_TIMEOUT = 30.0  # no bar at all for this long -> cast again
 
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform == "win32"
@@ -1522,6 +1522,51 @@ class MacroGUI:
             while self.is_running and self._run_token is token:
                 now = time.time()
                 img = capture.grab(self.fish_box)
+
+                # Check the bar first: while a cast is simply waiting for a
+                # bite there is no bar, and we must NOT reel the rod back. The
+                # (more expensive) line scan is skipped in that case.
+                left_bar_pos, right_bar_pos = find_bar_bounds(img)
+                found_bar = right_bar_pos is not None
+
+                if not found_bar:
+                    if (
+                        bar_seen_in_session
+                        and now - last_bar_seen > CATCH_BAR_LOST_TIMEOUT
+                    ):
+                        log("Catch bar gone - fish caught; recasting...")
+                        self._input.release()
+                        time.sleep(POST_CATCH_DELAY)
+                        self._cast_rod()
+                        last_cast = time.time()
+                        bar_seen_in_session = False
+                        calibrated = False
+                        offset = None
+                        continue
+                    if (
+                        not bar_seen_in_session
+                        and now - last_cast > CAST_FAIL_TIMEOUT
+                    ):
+                        # Only a genuinely dead cast is retried; waiting for a
+                        # bite never reels the rod in.
+                        log(
+                            f"No bite/bar for {now - last_cast:.0f}s "
+                            "- recasting..."
+                        )
+                        self._input.release()
+                        self._cast_rod()
+                        last_cast = time.time()
+                        calibrated = False
+                        offset = None
+                        continue
+                    self._input.release()
+                    continue
+
+                if not bar_seen_in_session:
+                    log("Catch bar detected - tracking")
+                    bar_seen_in_session = True
+                last_bar_seen = now
+
                 # line_x must be absolute (box x + pixel offset) to match bar_x.
                 line_rel = find_line_x(img)
                 line_x = (
@@ -1529,44 +1574,6 @@ class MacroGUI:
                     if line_rel is None
                     else int(self.fish_box["x"] + line_rel)
                 )
-                left_bar_pos, right_bar_pos = find_bar_bounds(img)
-                found_bar = right_bar_pos is not None
-
-                if found_bar:
-                    if not bar_seen_in_session:
-                        log("Catch bar detected - tracking")
-                    bar_seen_in_session = True
-                    last_bar_seen = now
-                elif (
-                    bar_seen_in_session
-                    and now - last_bar_seen > CATCH_BAR_LOST_TIMEOUT
-                ):
-                    log("Catch bar gone - fish caught; recasting...")
-                    self._input.release()
-                    time.sleep(POST_CATCH_DELAY)
-                    self._cast_rod()
-                    last_cast = time.time()
-                    bar_seen_in_session = False
-                    calibrated = False
-                    offset = None
-                    continue
-                elif now - last_cast > RECAST_IF_NO_BAR:
-                    # The cast was swallowed (catch animation, loot popup) or
-                    # missed: re-cast instead of waiting for a 20s timeout.
-                    log(
-                        f"No catch bar for {now - last_cast:.1f}s "
-                        "- recasting..."
-                    )
-                    self._input.release()
-                    self._cast_rod()
-                    last_cast = time.time()
-                    bar_seen_in_session = False
-                    calibrated = False
-                    offset = None
-                    continue
-                else:
-                    self._input.release()
-                    continue
 
                 if found_bar and not calibrated:
                     log("Calibrating bar offset...")

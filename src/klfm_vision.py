@@ -25,21 +25,22 @@ def is_white_with_tolerance(r, g, b, tolerance: int = 3) -> bool:
     )
 
 
-def find_line_x(img: np.ndarray):
+def find_line_x(img: np.ndarray, threshold: int = WHITE_THRESHOLD):
     """Column of the first white pixel, scanning rows then columns.
 
-    The original Windows macro required an exact (255, 255, 255) pixel; the
-    threshold keeps that behaviour while tolerating capture resampling.
+    Rows are scanned one at a time and scanning stops at the first hit, which
+    keeps the common case (line near the top of the box) cheap.
     """
-    mask = (
-        (img[:, :, 0] >= WHITE_THRESHOLD)
-        & (img[:, :, 1] >= WHITE_THRESHOLD)
-        & (img[:, :, 2] >= WHITE_THRESHOLD)
-    )
-    _, xs = np.nonzero(mask)
-    if xs.size == 0:
-        return None
-    return int(xs[0])
+    for row in img:
+        mask = (
+            (row[:, 0] >= threshold)
+            & (row[:, 1] >= threshold)
+            & (row[:, 2] >= threshold)
+        )
+        xs = np.nonzero(mask)[0]
+        if xs.size:
+            return int(xs[0])
+    return None
 
 
 def find_bar_bounds(img: np.ndarray, tolerance: int = 3, rows_from_bottom: int = 5):
